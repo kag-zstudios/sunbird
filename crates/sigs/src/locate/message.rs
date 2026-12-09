@@ -236,9 +236,10 @@ pub struct MessageBody {
 /// Its head loads the id off the first argument, and the colors' address is
 /// taken off the second, or a copy of it reloaded from the stack.
 pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
-   const HEAD: usize = 0x60;
+   const HEAD: usize = 0x80;
    const BLOCK: usize = 0x100;
-   const COLORS: Range<u64> = 0x100..0x400;
+   const COLORS: Range<usize> = 0x100..0x400;
+   const SHRUNK: Range<usize> = 0x80..0x400;
    let (message, config) = (
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,
@@ -267,10 +268,10 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          .one("message body builder")?
    };
    let flat = func.flat_steps();
-   let head = &flat[..flat.len().min(HEAD)];
+   let head = without_restores(ix.isa, &flat[..flat.len().min(HEAD)]);
 
    let mut message_id = None;
-   flow::follow(ix.isa, head, message, |step, holds| {
+   flow::follow(ix.isa, &head, message, |step, holds| {
       if let Op::Load {
          base,
          offset,
@@ -286,23 +287,30 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    });
    let message_id = message_id.ok_or("message body id load not found")?;
 
-   let mut row_colors = None;
+   let mut taken = Vec::new();
    flow::follow(
       ix.isa,
       &without_restores(ix.isa, &flat[..flat.len().min(BLOCK)]),
       config,
       |step, holds| {
          if let Op::Offset { base, offset, .. } = step.op
-            && row_colors.is_none()
             && holds(base)
-         {
-            row_colors = u64::try_from(offset)
+            && let Some(offset) = usize::try_from(offset)
                .ok()
-               .filter(|offset| COLORS.contains(offset))
-               .and_then(|offset| usize::try_from(offset).ok());
+               .filter(|at| SHRUNK.contains(at))
+         {
+            taken.push(offset);
          }
       },
    );
+   // Windows 101257 shrank the config to put the colors at 0xd0. Builds before
+   // it were only ever checked past 0x100, so a lower address counts only when
+   // none there is taken.
+   let row_colors = taken
+      .iter()
+      .find(|at| COLORS.contains(at))
+      .or_else(|| taken.first())
+      .copied();
    Ok(MessageBody {
       func: func.start,
       message_id,
@@ -311,9 +319,10 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
 }
 
 /// `steps` without the loads that put a register back from the slot the
-/// prologue saved it in. macOS 100825 returns early before taking the colors'
-/// address, and its epilogue would otherwise end the copy the body keeps of
-/// an argument in a callee-saved register.
+/// prologue saved it in, or the pops doing so. macOS 100825 returns early
+/// before taking the colors' address, and Windows 101257 before reloading the
+/// message it spilled off a frame pointer, and their epilogues would otherwise
+/// end the copy the body keeps of an argument.
 fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
    const PROLOGUE: usize = 16;
    let sp = isa.sp();
@@ -336,6 +345,13 @@ fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
       }
    }
    let restores = |step: &Step| {
+      // A register `pop`, not the `push imm; pop reg` idiom (an `Imm`).
+      if matches!(step.writeback, Some((base, by)) if base == sp && by > 0)
+         && step.writes != 0
+         && step.op == Op::Other
+      {
+         return true;
+      }
       match step.op {
          Op::Load {
             reg,
