@@ -45,7 +45,9 @@ use phoenix_sigs::{
    layout,
    locate::menu::{
       MenuLayout,
+      ServerMenu,
       SubmenuLayout,
+      TargetMenu,
       icon_names,
    },
 };
@@ -798,11 +800,26 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          return;
       },
    };
+   let guild = match menus.guild {
+      ServerMenu::Rows(menu) => Some(menu),
+      ServerMenu::OtherItems { stride, .. } => {
+         log::info!(
+            "desktop context menu: the server menu builds {stride:#x}-byte items, not MenuItem, \
+             no rows on servers"
+         );
+         None
+      },
+   };
+   let kinds = [Some(menus.user), Some(menus.channel), guild];
    // The rows steps come first: without one a builder's detour has nothing to
-   // append to. Windows shares one or two steps across the three menus while
-   // Linux can compile one per menu, and ShadowHook refuses a second hook on
-   // one address, so each distinct step is hooked once.
-   let mut unique = menus.rows.to_vec();
+   // append to. Builds share one step between menus or compile one per menu,
+   // and ShadowHook refuses a second hook on one address, so each distinct step
+   // is hooked once.
+   let mut unique = kinds
+      .iter()
+      .flatten()
+      .map(|menu| menu.rows)
+      .collect::<Vec<_>>();
    unique.sort_unstable();
    unique.dedup();
    let row_detours = [
@@ -831,15 +848,15 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       target_detour::<1> as *const () as usize,
       target_detour::<2> as *const () as usize,
    ];
-   for (kind_idx, (what, build, rows_step)) in [
-      ("person", menus.user, menus.rows[0]),
-      ("channel", menus.channel, menus.rows[1]),
-      ("server", menus.guild, menus.rows[2]),
-   ]
-   .into_iter()
-   .enumerate()
+   for (kind_idx, (what, menu)) in ["person", "channel", "server"]
+      .into_iter()
+      .zip(kinds)
+      .enumerate()
    {
-      let Some(&(_, rows_slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == rows_step) else {
+      let Some(TargetMenu { build, rows }) = menu else {
+         continue;
+      };
+      let Some(&(_, rows_slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == rows) else {
          continue;
       };
       // SAFETY: as above; each builder takes its target's id by value in the
