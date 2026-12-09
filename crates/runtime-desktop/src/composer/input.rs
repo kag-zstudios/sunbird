@@ -55,13 +55,39 @@ struct Edit {
    done:    mpsc::Sender<()>,
 }
 
-pub(super) fn install(ix: &located::LazyIndex<'_>) {
+/// Locates insertion for the button row render at `row`, returning the
+/// render to hook apart from it when the row does not draw the message box
+/// (Canary 2.0.101257 draws only the gift button there).
+pub(super) fn install(ix: &located::LazyIndex<'_>, row: usize) -> Option<usize> {
    match located::COMPOSER_INPUT.get(ix) {
       Ok(input) => {
          let _ = INPUT.set(input);
+         (input.render != row).then_some(input.render)
       },
-      Err(err) => log::warn!("composer insertion: {err}"),
+      Err(err) => {
+         log::warn!("composer insertion: {err}");
+         None
+      },
    }
+}
+
+/// Applies the edits for the message box `render` just drew, from the
+/// render's own integer arguments past its return slot.
+///
+/// # Safety
+///
+/// `args` are the arguments of a call to `render` that has just returned,
+/// on GPUI's thread, before its caller resumes.
+pub(super) unsafe fn field_drawn(render: usize, args: [usize; 5]) {
+   let Some(input) = INPUT.get().filter(|input| input.render == render) else {
+      return;
+   };
+   let (Some(&window), Some(&cx)) = (args.get(input.args.window), args.get(input.args.cx)) else {
+      return;
+   };
+   // SAFETY: the editor's render takes the pane first and the channel id
+   // second, and the caller forwards the call's live Window and Context.
+   unsafe { apply(args[0], args[1], window, cx) };
 }
 
 pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
@@ -157,7 +183,7 @@ type Insert = unsafe extern "C" fn(*const u8, *mut c_void, *const BorrowedString
 ///
 /// Called after the message box was drawn, with this render's pane, channel,
 /// Window and Context still live on GPUI's thread.
-pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
+unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
    let window = ptr::with_exposed_provenance::<*const usize>(window);

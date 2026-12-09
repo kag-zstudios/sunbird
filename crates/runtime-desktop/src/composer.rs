@@ -220,8 +220,16 @@ pub mod buttons {
 
    static ORIG: OnceLock<RenderFn> = OnceLock::new();
    /// Where the render takes its Window and Context, unset when neither
-   /// layout matched, which leaves the view scope and text insertion off.
+   /// layout matched, which leaves the view scope off.
    static ARGS: OnceLock<ComposerArgs> = OnceLock::new();
+   /// The button row render, which draws the message box until Canary
+   /// 2.0.101257.
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   static ROW: OnceLock<usize> = OnceLock::new();
+   /// The message box's own render and its original, hooked apart from the
+   /// row once the row no longer draws the message box.
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   static ORIG_FIELD: OnceLock<(usize, RenderFn)> = OnceLock::new();
 
    /// Adds or replaces the button with `button.id` in `place` and redraws.
    pub fn set(place: Place, button: Button) {
@@ -308,7 +316,10 @@ pub mod buttons {
       install_ids(image);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if ids_hooked() {
-         super::input::install(ix);
+         let _ = ROW.set(func);
+         if let Some(render) = super::input::install(ix, func) {
+            install_field(image, render);
+         }
       }
       install_tooltips(ix);
    }
@@ -665,6 +676,7 @@ pub mod buttons {
       let previous_field = super::input::FIELD_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
       let previous_list = super::input::LIST_DRAWN.replace(false);
+      #[cfg(any(x86_desktop, target_os = "macos"))]
       let slots = ARGS.get().map(|args| {
          let all = [a0, a1, a2, a3, a4];
          (all[args.window], all[args.cx])
@@ -682,15 +694,67 @@ pub mod buttons {
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if super::input::FIELD_DRAWN.replace(previous_field)
-         && let Some((window, cx)) = slots
+         && let Some(&row) = ROW.get()
       {
          // SAFETY: the render has released its child borrows. Its pane,
          // Window and Context stay live until this detour returns.
-         unsafe { super::input::apply(a0, a1, window, cx) };
+         unsafe { super::input::field_drawn(row, [a0, a1, a2, a3, a4]) };
       }
       #[cfg(any(x86_desktop, target_os = "macos"))]
       super::input::LIST_DRAWN.set(previous_list);
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
+      out
+   }
+
+   /// Hooks the render that draws the message box where the button row no
+   /// longer does.
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   fn install_field(image: &Image<'static>, render: usize) {
+      // SAFETY: runs from `prepare` before Discord's threads. The locator
+      // checked that `render` takes the row's former arguments: five, an
+      // `AnyElement` returned through the return slot, and the Window and
+      // Context in the slots it reports.
+      let Some(orig) = (unsafe {
+         crate::hook::<RenderFn>(
+            image,
+            render,
+            field_detour as *const () as usize,
+            "composer insertion: hook failed",
+         )
+      }) else {
+         return;
+      };
+      let _ = ORIG_FIELD.set((render, orig));
+      log::info!("composer insertion: hooked the message box @ {render:#x}");
+   }
+
+   /// The message box names its field and suggestion list while it renders,
+   /// as the button row did when it drew them.
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   unsafe extern "C" fn field_detour(
+      a0: usize,
+      a1: usize,
+      a2: usize,
+      a3: usize,
+      a4: usize,
+   ) -> RawAnyElement {
+      let &(render, orig) = ORIG_FIELD
+         .get()
+         .expect("the detour only runs once ORIG_FIELD is set");
+      let in_bar = IN_BAR.replace(true);
+      let previous_field = super::input::FIELD_DRAWN.replace(false);
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      let previous_list = super::input::LIST_DRAWN.replace(false);
+      // SAFETY: forwards every argument to the render.
+      let out = unsafe { orig(a0, a1, a2, a3, a4) };
+      IN_BAR.set(in_bar);
+      if super::input::FIELD_DRAWN.replace(previous_field) {
+         // SAFETY: the render has released its child borrows. Its pane,
+         // Window and Context stay live until this detour returns.
+         unsafe { super::input::field_drawn(render, [a0, a1, a2, a3, a4]) };
+      }
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      super::input::LIST_DRAWN.set(previous_list);
       out
    }
 

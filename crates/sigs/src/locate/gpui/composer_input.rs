@@ -1,12 +1,13 @@
 //! The chat pane's rich-text entity and GPUI's borrowed-string edit.
 
 use super::{
+   ComposerArgs,
    Expr,
    Trace,
+   composer_render_args,
    current_view,
    trace,
    unique,
-   verify_composer_args,
 };
 use crate::{
    Found,
@@ -65,6 +66,12 @@ pub struct ComposerInput {
    pub active: usize,
    /// `fn(&Entity<RichTextState>, &mut App, &String)`.
    pub insert: usize,
+   /// The render drawing the editor, `fn(pane, channel id, ..)` with its
+   /// Window and Context in [`Self::args`]. It is the chat bar's button row
+   /// until Canary 2.0.101257, where the row only draws the gift button and
+   /// the composer's own render draws the editor.
+   pub render: usize,
+   pub args:   ComposerArgs,
 }
 
 /// The caret observes both focus within the editor and window activation.
@@ -476,11 +483,7 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
 /// the callback reads exactly its pointer and length for the mention edit.
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    let (editor, update_entity, insert_text) = mention(ix)?;
-   verify_composer_args(ix, current_view(ix)?)?;
-   let render = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
-   if !draws_editor(ix, &render, editor) {
-      return Err(format!("composer does not draw the mention action's editor at {editor:#x}"));
-   }
+   let (render, args) = editor_render(ix, editor)?;
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {
       let Some(f) = ix.function(site) else { continue };
@@ -528,5 +531,29 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
       editor,
       active: active_window(ix)?,
       insert: unique(wrappers, "borrowed composer insert")?,
+      render,
+      args,
    })
+}
+
+/// The render that draws the pane's editor at `editor`, the chat bar's
+/// button row or a render naming the `composer-field` element, and the
+/// slots it takes its Window and Context in.
+fn editor_render(ix: &Index<'_>, editor: usize) -> Found<(usize, ComposerArgs)> {
+   let mut candidates = vec![crate::locate::composer::composer_buttons(ix)?];
+   candidates.extend(ix.literal(b"composer-field").into_iter().map(|f| f.start));
+   candidates.sort_unstable();
+   candidates.dedup();
+   let current_view = current_view(ix)?;
+   let mut found = Vec::new();
+   for start in candidates {
+      let render = ix.func(start)?;
+      if draws_editor(ix, &render, editor) {
+         found.push((start, composer_render_args(ix, &render, current_view)?));
+      }
+   }
+   if found.is_empty() {
+      return Err(format!("no composer render draws the mention action's editor at {editor:#x}"));
+   }
+   unique(found, "composer editor render")
 }
