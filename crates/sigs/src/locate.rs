@@ -899,12 +899,19 @@ pub const LOCATORS: &[Locator] = &[
       name:     "message to_value",
       families: DESKTOP,
       // arm64 builds outline the drop glue past recognizing, and serialize
-      // through `message::message_writer` instead.
+      // through `message::message_writer` instead, as x86 does once Phoenix
+      // stores messages without `to_value` (2.0.101257).
       run:      |ix| {
          if ix.isa == crate::index::Isa::Aarch64 {
             Ok("arm64 serializes through the writer".to_owned())
          } else {
-            message::message_json(ix).map(|found| format!("{found:x?}"))
+            message::message_json(ix)
+               .map(|found| format!("{found:x?}"))
+               .or_else(|json| {
+                  message::message_writer(ix)
+                     .map(|found| format!("writer {found:x?}"))
+                     .map_err(|writer| format!("{json}, and the writer: {writer}"))
+               })
          }
       },
    },
