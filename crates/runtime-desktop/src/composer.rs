@@ -149,6 +149,7 @@ pub mod buttons {
    use phoenix_sigs::locate::{
       clickable,
       composer,
+      gpui::ComposerArgs,
    };
 
    use crate::{
@@ -218,6 +219,9 @@ pub mod buttons {
    type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
 
    static ORIG: OnceLock<RenderFn> = OnceLock::new();
+   /// Where the render takes its Window and Context, unset when neither
+   /// layout matched, which leaves the view scope and text insertion off.
+   static ARGS: OnceLock<ComposerArgs> = OnceLock::new();
 
    /// Adds or replaces the button with `button.id` in `place` and redraws.
    pub fn set(place: Place, button: Button) {
@@ -293,6 +297,14 @@ pub mod buttons {
       };
       let _ = ORIG.set(orig);
       log::info!("composer buttons: hooked the button row @ {func:#x}");
+      match crate::located::get("gpui::composer_args", || {
+         phoenix_sigs::locate::gpui::composer_args(ix)
+      }) {
+         Ok(args) => {
+            let _ = ARGS.set(args);
+         },
+         Err(err) => log::warn!("composer buttons: {err}, view scope and insertion stay off"),
+      }
       install_ids(image);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if ids_hooked() {
@@ -653,19 +665,28 @@ pub mod buttons {
       let previous_field = super::input::FIELD_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
       let previous_list = super::input::LIST_DRAWN.replace(false);
+      let slots = ARGS.get().map(|args| {
+         let all = [a0, a1, a2, a3, a4];
+         (all[args.window], all[args.cx])
+      });
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      // SAFETY: these are the original arguments in the slots checked by view_notify.
-      let previous_view = unsafe { scope_view(a3, a4) };
+      let previous_view = match slots {
+         // SAFETY: these are the original arguments in the slots composer_args checked.
+         Some((window, cx)) => unsafe { scope_view(window, cx) },
+         None => super::ACTIVE_VIEW.replace(None),
+      };
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
       #[cfg(any(x86_desktop, target_os = "macos"))]
       super::ACTIVE_VIEW.set(previous_view);
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
-      if super::input::FIELD_DRAWN.replace(previous_field) {
+      if super::input::FIELD_DRAWN.replace(previous_field)
+         && let Some((window, cx)) = slots
+      {
          // SAFETY: the render has released its child borrows. Its pane,
          // Window and Context stay live until this detour returns.
-         unsafe { super::input::apply(a0, a1, a3, a4) };
+         unsafe { super::input::apply(a0, a1, window, cx) };
       }
       #[cfg(any(x86_desktop, target_os = "macos"))]
       super::input::LIST_DRAWN.set(previous_list);

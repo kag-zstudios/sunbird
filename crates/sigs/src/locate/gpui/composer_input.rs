@@ -479,7 +479,7 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    verify_composer_args(ix, current_view(ix)?)?;
    let render = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
    if !draws_editor(ix, &render, editor) {
-      return Err("composer does not draw the mention action's editor".to_owned());
+      return Err(format!("composer does not draw the mention action's editor at {editor:#x}"));
    }
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {
