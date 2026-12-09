@@ -163,6 +163,9 @@ fn offsets_feature(func: Func<'_>, arg: Reg) -> bool {
 /// they point anywhere inside it). `meetsApplicationStreamRequirements` is the
 /// one opening with two byte reads off `&Perks`, and `perks(out, store)` is
 /// the one of their callees holding the 10 MiB and 1 GiB upload limits.
+/// Windows Canary 2.0.101257 builds the perks in the readers' callers
+/// instead, beside a builder of a tier's perks with the same limits, so there
+/// it is the one of their callees that also reads through the store.
 fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
    let users: BTreeSet<usize> = ix
       .image
@@ -179,20 +182,53 @@ fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
       })
       .collect();
    let (_, mid, high) = crate::one("stream quality check", &meets)?;
-   let builders: BTreeSet<usize> = users
-      .iter()
-      .filter_map(|&at| ix.func(at).ok())
-      .flat_map(|func| func.calls())
-      .filter(|&at| {
-         ix.func(at)
-            .is_ok_and(|func| has_imms(func, &[0x00A0_0000, 0x4000_0000]))
-      })
-      .collect();
+   let builders_in = |callers: &BTreeSet<usize>, keep: &dyn Fn(Func<'_>) -> bool| {
+      callers
+         .iter()
+         .filter_map(|&at| ix.func(at).ok())
+         .flat_map(|func| func.calls())
+         .filter(|&at| {
+            ix.func(at)
+               .is_ok_and(|func| has_imms(func, &[0x00A0_0000, 0x4000_0000]) && keep(func))
+         })
+         .collect::<BTreeSet<_>>()
+   };
+   let mut builders = builders_in(&users, &|_| true);
+   if builders.is_empty() {
+      let callers = users
+         .iter()
+         .filter_map(|&at| ix.func(at).ok())
+         .flat_map(|func| {
+            func
+               .callers()
+               .iter()
+               .map(|caller| caller.start)
+               .collect::<Vec<_>>()
+         })
+         .collect();
+      builders = builders_in(&callers, &|func| reads_store(ix, func));
+   }
    Ok((
       crate::one("perks builder", &builders.into_iter().collect::<Vec<_>>())?,
       mid,
       high,
    ))
+}
+
+/// How many opening steps of `perks(out, store)` [`reads_store`] looks at.
+const STORE_REACH: usize = 16;
+
+/// Whether `func` loads through its second argument, past its return slot,
+/// in its opening instructions.
+fn reads_store(ix: &Index<'_>, func: Func<'_>) -> bool {
+   let Some(store) = ix.isa.slot_arg(0) else {
+      return false;
+   };
+   func.head(STORE_REACH).iter().any(|step| {
+      matches!(step.op,
+         Op::Load { base, .. } | Op::CmpMem { base, .. } | Op::TestMem { base, .. }
+            if base == store)
+   })
 }
 
 /// The two byte offsets `func` reads off its first argument in its opening
