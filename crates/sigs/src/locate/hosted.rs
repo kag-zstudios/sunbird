@@ -74,6 +74,25 @@ pub(crate) fn calls_from(ix: &Index<'_>, page: &Func<'_>, hit: usize) -> Found<V
       .collect())
 }
 
+/// Every call in `page`'s flattened steps, with its arguments.
+pub(crate) fn all_calls(ix: &Index<'_>, page: &Func<'_>) -> Vec<Call> {
+   let steps = page.flat_steps();
+   let regs = regs_of(ix, &steps);
+   steps
+      .iter()
+      .zip(&regs)
+      .filter_map(|(step, regs)| {
+         let Op::Call(callee) = step.op else {
+            return None;
+         };
+         Some(Call {
+            callee,
+            args: args(ix, regs),
+         })
+      })
+      .collect()
+}
+
 fn args(ix: &Index<'_>, regs: &Regs) -> [Val; 4] {
    std::array::from_fn(|at| {
       ix.isa
