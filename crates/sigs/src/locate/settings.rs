@@ -105,11 +105,18 @@ fn continues_prose(ix: &Index<'_>, at: usize) -> bool {
       .is_some_and(|byte| byte[0] == b' ' || byte[0].is_ascii_lowercase())
 }
 
-/// A `cmp page - 9, 15` that sends pages outside 9 to 24 to "visible".
+/// The first flag-gated settings page, which `is_page_visible` subtracts.
+const FIRST_GATED: u8 = 9;
+
+/// A `cmp page - 9, bound` that sends pages outside 9 to `9 + bound` to
+/// "visible".
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VisibilityGuard {
-   pub cmp: usize,
-   pub len: u8,
+   pub cmp:   usize,
+   pub len:   u8,
+   /// 15 through 2.0.100825, where Phoenix is page 24, and 16 on 2.0.101257,
+   /// which adds a plain Phoenix page and makes `Phoenix Dev` page 25.
+   pub bound: u8,
 }
 
 impl VisibilityGuard {
@@ -119,38 +126,58 @@ impl VisibilityGuard {
       self.cmp + self.len as usize - 1
    }
 
-   /// `cmp wN, #0xe`, written over the arm64 guard's `cmp wN, #0xf`.
+   /// The bound one lower, which leaves the last gated page to "visible".
+   #[must_use]
+   pub const fn lowered_imm8(&self) -> u8 {
+      self.bound - 1
+   }
+
+   /// The last gated page, which the lowered guard shows.
+   #[must_use]
+   pub const fn page(&self) -> u8 {
+      FIRST_GATED + self.bound
+   }
+
+   /// The arm64 guard's `cmp wN, #bound` with its immediate one lower.
    #[must_use]
    pub const fn lowered(cmp: u32) -> u32 {
-      (cmp & !(0xFFF << 10)) | (0xE << 10)
+      let imm = (cmp >> 10) & 0xFFF;
+      (cmp & !(0xFFF << 10)) | (imm.saturating_sub(1) << 10)
    }
 }
 
 /// Every copy of `is_page_visible`'s page-range guard, which the runtime
-/// lowers so page 24 is always shown.
+/// lowers so the last gated page is always shown.
 ///
-/// Pages 9 to 24 switch on flags through a jump table and the rest are
-/// visible, so each copy has `page - 9`, a compare with 15, a branch, and soon
-/// after the table's address. Builds before 2.0.3 open with it; 2.0.3 first
-/// tests a new flag and handles a few pages, about 20 instructions in.
+/// Pages 9 to `9 + bound` switch on flags through a jump table and the rest
+/// are visible, so each copy has `page - 9`, a compare with the bound, a
+/// branch, and soon after the table's address. Builds before 2.0.3 open with
+/// it; 2.0.3 first tests a new flag and handles a few pages, about 20
+/// instructions in (23 on 2.0.101257). Every copy compares with one bound.
 pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
-   const HEAD: usize = 32;
-   const OPENS: usize = 24;
+   const HEAD: usize = 40;
+   const OPENS: usize = 32;
    const TABLE: usize = 8;
    // macOS's `push rbp; mov rbp, rsp`.
    const FRAME: usize = 2;
+   // Phoenix's page 24 through 2.0.100825 and Phoenix Dev's 25 on 2.0.101257,
+   // with room for pages added later.
+   const BOUNDS: std::ops::RangeInclusive<u64> = 15..=20;
 
    let guard = |head: &[Step]| {
       (1..OPENS.min(head.len().saturating_sub(1))).find_map(|at| {
-         let Op::Cmp { reg, value: 15 } = head[at].op else {
+         let Op::Cmp { reg, value } = head[at].op else {
             return None;
          };
+         let bound = u8::try_from(value)
+            .ok()
+            .filter(|_| BOUNDS.contains(&value))?;
          let table = head[at + 2..head.len().min(at + 2 + TABLE)]
             .iter()
             .any(|step| matches!(step.op, Op::Addr { .. }));
          // arm64 2.0.3 sets a flag between the subtract and the compare.
          let subtracted = (at.saturating_sub(2)..at).rev().any(|from| {
-            subtracts(ix, &head[from]) == Some((reg, 9))
+            subtracts(ix, &head[from]) == Some((reg, u64::from(FIRST_GATED)))
                && head[from + 1..at]
                   .iter()
                   .all(|step| step.writes & 1 << reg == 0)
@@ -159,18 +186,20 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
             VisibilityGuard {
                cmp: head[at].at,
                len: head[at].len,
+               bound,
             },
          )
       })
    };
-   // A compare with 15 among the first instructions rejects nearly every function cheaply.
+   // A compare with a bound among the first instructions rejects nearly every
+   // function cheaply.
    let found = ix
       .heads(FRAME + OPENS, |head| {
          head[x86_frame(ix, head)..]
             .iter()
             .take(OPENS)
             .skip(1)
-            .any(|step| matches!(step.op, Op::Cmp { value: 15, .. }))
+            .any(|step| matches!(step.op, Op::Cmp { value, .. } if BOUNDS.contains(&value)))
       })
       .into_iter()
       .filter_map(|func| {
@@ -178,6 +207,13 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
          guard(&head[x86_frame(ix, &head)..])
       })
       .collect::<Vec<_>>();
+   if let Some(first) = found.first()
+      && found.iter().any(|guard| guard.bound != first.bound)
+   {
+      return Err(format!(
+         "settings visibility guards disagree on the last page: {found:x?}"
+      ));
+   }
    match found.len() {
       1..=4 => Ok(found),
       count => Err(format!("settings visibility guard matched {count} times")),

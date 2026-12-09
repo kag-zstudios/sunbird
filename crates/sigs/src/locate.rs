@@ -1049,7 +1049,14 @@ pub const LOCATORS: &[Locator] = &[
          settings::settings_visibility(ix).map(|guards| {
             guards
                .iter()
-               .map(|guard| format!("{:#x} (imm8 {:#x})", guard.cmp, guard.imm8()))
+               .map(|guard| {
+                  format!(
+                     "{:#x} (imm8 {:#x}, page {})",
+                     guard.cmp,
+                     guard.imm8(),
+                     guard.page()
+                  )
+               })
                .collect::<Vec<_>>()
                .join(", ")
          })

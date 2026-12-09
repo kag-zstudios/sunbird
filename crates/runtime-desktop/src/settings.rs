@@ -5,7 +5,8 @@
 //! before Discord's threads:
 //! 1. `is_page_visible`'s range guard (`pages 9..=24`) is lowered to `9..=23`,
 //!    so page 24 (`Other -> Phoenix`) falls through to `return true` and shows
-//!    with Discord's own label and content.
+//!    with Discord's own label and content. 2.0.101257 gates `9..=25`, whose
+//!    last page is `Phoenix Dev`, so "page 24" below is the guard's last page.
 //! 2. The sidebar's entry push gets a **Sunbird Settings** category with native
 //!    rows built by Log Out's constructor, inserted after Experience, and
 //!    `host::section` (the one loader of the Privacy and Notifications pages'
@@ -39,6 +40,7 @@ use std::{
       OnceLock,
       atomic::{
          AtomicBool,
+         AtomicU8,
          AtomicU16,
          AtomicUsize,
          Ordering,
@@ -62,9 +64,14 @@ use crate::gpui::{
    Tab,
 };
 
-/// The last flag-gated settings page, `Other -> Phoenix` (`24`, from `sub #9;
-/// cmp #0xf`), which the fallback takes over.
-const PHOENIX_PAGE: u8 = 24;
+/// The last flag-gated settings page, which the fallback takes over: `Other ->
+/// Phoenix` (24, from `sub #9; cmp #0xf`) until 2.0.101257 makes it `Phoenix
+/// Dev` (25), read from the visibility guard's bound where it decodes.
+static PHOENIX_PAGE: AtomicU8 = AtomicU8::new(24);
+
+fn phoenix_page() -> u8 {
+   PHOENIX_PAGE.load(Ordering::Acquire)
+}
 
 /// The largest sidebar entry and click closure Sunbird's row is built in.
 const MAX_ENTRY: usize = 0x200;
@@ -299,7 +306,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    if install_entry(image, ix, page_offset) {
       let _ = MODE.set(Mode::Entry);
-      log::info!("desktop settings: Sunbird has its own entry, page {PHOENIX_PAGE} stays Phoenix");
+      log::info!(
+         "desktop settings: Sunbird has its own entry, page {} stays Phoenix",
+         phoenix_page()
+      );
    } else {
       relabel(image, ix);
    }
@@ -336,7 +346,7 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match written {
       Ok(()) => {
          let _ = MODE.set(Mode::TakeOver);
-         log::info!("desktop settings: page {PHOENIX_PAGE} is Sunbird");
+         log::info!("desktop settings: page {} is Sunbird", phoenix_page());
       },
       Err(err) => log::warn!("desktop settings: relabel failed: {err}"),
    }
@@ -348,13 +358,17 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
    })) else {
       return;
    };
+   // The guards agree on one bound, and its page is the one Sunbird selects.
+   if let Some(guard) = guards.first() {
+      PHOENIX_PAGE.store(guard.page(), Ordering::Release);
+   }
    // Tightening `cmp r8d, 0xf` -> `0x0e` excludes page 24 (`24 - 9 = 15`) from
    // the gated switch so `is_page_visible(24)` returns `true` unconditionally.
    for guard in guards {
       let written = if let Isa::X86_64 { .. } = Isa::HOST {
          // SAFETY: single-byte immediate patch in `.text` executed from
          // `DllMain`.
-         unsafe { image.write_code(guard.imm8(), &[0x0E]) }
+         unsafe { image.write_code(guard.imm8(), &[guard.lowered_imm8()]) }
       } else {
          let Some(cmp) = image.read_u32(guard.cmp) else {
             log::warn!(
@@ -369,7 +383,13 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
          unsafe { image.write_code(guard.cmp, &lowered) }
       };
       match written {
-         Ok(()) => log::info!("desktop settings: page 24 visible @ {:#x}", guard.cmp),
+         Ok(()) => {
+            log::info!(
+               "desktop settings: page {} visible @ {:#x}",
+               guard.page(),
+               guard.cmp
+            );
+         },
          Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
       }
    }
@@ -864,14 +884,15 @@ fn select_phoenix(state: *mut c_void, cx: *mut c_void) {
    // SAFETY: `state` is the live `HostState` the sidebar renders, holding the
    // page byte at the offset `host::section` reads.
    let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
-   if page == PHOENIX_PAGE {
+   let phoenix = phoenix_page();
+   if page == phoenix {
       return;
    }
    SELECTING.set(true);
    // SAFETY: the sidebar render runs inside `HostState`'s update, which hands
    // it `&mut HostState` and that entity's `Context`, what the setter takes;
    // the render reads the page only after this returns.
-   unsafe { setter(state, PHOENIX_PAGE, cx) };
+   unsafe { setter(state, phoenix, cx) };
    SELECTING.set(false);
 }
 
@@ -1077,7 +1098,7 @@ unsafe extern "C" fn section_detour(
       let page = unsafe { *host_state.cast::<u8>().add(offset) };
       let show = match MODE.get().copied() {
          Some(Mode::Entry) => OPEN.load(Ordering::Acquire),
-         Some(Mode::TakeOver) => page == PHOENIX_PAGE,
+         Some(Mode::TakeOver) => page == phoenix_page(),
          None => false,
       };
       if show {
