@@ -1168,6 +1168,15 @@ const COMPOSER_ARGS: [ComposerArgs; 2] =
 /// cx)` pair (Canary 2.0.101257 calls no `current_view` there).
 pub(super) fn verify_composer_args(ix: &Index<'_>, current_view: usize) -> Found<ComposerArgs> {
    let render = ix.func(super::composer::composer_buttons(ix)?)?;
+   composer_render_args(ix, &render, current_view)
+}
+
+/// [`ComposerArgs`] of `render`, any render taking the composer's arguments.
+pub(super) fn composer_render_args(
+   ix: &Index<'_>,
+   render: &Func<'_>,
+   current_view: usize,
+) -> Found<ComposerArgs> {
    let window = ix.isa.arg(0).ok_or("composer window ABI")?;
    let app = ix.isa.arg(1).ok_or("composer App ABI")?;
    let steps = render.flat_steps();
