@@ -256,12 +256,33 @@ fn home() -> PathBuf {
    }
    #[cfg(windows)]
    {
-      // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
-      // parent matches Phoenix's `store/<account>/cache.sqlite` root.
-      let base = env::var_os("LOCALAPPDATA")
-         .filter(|dir| !dir.is_empty())
-         .map_or_else(env::temp_dir, PathBuf::from);
-      base.join("DiscordPhoenix").join("sunbird")
+      // Sits directly under Phoenix's data folder so its parent matches the
+      // `store/<account>/cache.sqlite` root: `phoenix` beside the
+      // `phoenix-<version>` build running in a channel install
+      // (`%LOCALAPPDATA%\DiscordCanary`), else the official installer's
+      // `%LOCALAPPDATA%\DiscordPhoenix`. The launcher's `discord::data_dir`
+      // resolves the same folder from outside.
+      let channel = env::current_exe().ok().and_then(|exe| {
+         let build = exe.parent()?;
+         // A dotted numeric version after `phoenix-`, as the launcher's
+         // `channel_root` requires, so both recognize the same installs: a
+         // `phoenix-backup` folder is not one.
+         let version = build.file_name()?.to_str()?.strip_prefix("phoenix-")?;
+         (!version.is_empty() && version.split('.').all(|part| part.parse::<u32>().is_ok()))
+            .then_some(())?;
+         // Discord's updater marks the install; `phoenix` may not exist yet
+         // on its first start, before Discord creates it.
+         let root = build.parent()?;
+         root.join("Update.exe").is_file().then(|| root.join("phoenix"))
+      });
+      channel
+         .unwrap_or_else(|| {
+            env::var_os("LOCALAPPDATA")
+               .filter(|dir| !dir.is_empty())
+               .map_or_else(env::temp_dir, PathBuf::from)
+               .join("DiscordPhoenix")
+         })
+         .join("sunbird")
    }
 }
 
