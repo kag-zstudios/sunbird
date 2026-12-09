@@ -68,6 +68,8 @@ pub enum ValueArg {
    /// `(field, data, len, window, cx)`: Windows arm64 2498 passes the
    /// string's data and length in place of the reference.
    Promoted,
+   /// `(field, value: &String, cx)`: Canary 2.0.101223 takes no window.
+   Windowless,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -696,7 +698,8 @@ fn pick_set_value(
 /// that call.
 ///
 /// [`ValueArg::Borrowed`] reads the data and length 8 and 16 bytes into its
-/// second argument. [`ValueArg::Promoted`] hands its second and third
+/// second argument, with `cx` fourth, and [`ValueArg::Windowless`] the same
+/// with `cx` third. [`ValueArg::Promoted`] hands its second and third
 /// arguments, the data and length, straight to its first call.
 fn value_arg(ix: &Index<'_>, func: &Func<'_>) -> Option<ValueArg> {
    /// The reads come within the opening instructions.
@@ -717,32 +720,34 @@ fn value_arg(ix: &Index<'_>, func: &Func<'_>) -> Option<ValueArg> {
       holds(cx, base)
    };
 
-   // The value and `cx`.
-   let borrowed = [ix.isa.arg(1)?, ix.isa.arg(3)?];
-   let (mut data, mut len, mut app) = (false, false, false);
-   track_args(ix, steps, borrowed, |step, [values, contexts]| {
-      match step.op {
-         Op::Load {
-            base,
-            offset,
-            size: 8,
-            ..
-         } if holds(values, base) => {
-            data |= offset == 8;
-            len |= offset == 16;
-         },
-         Op::LoadPair {
-            base,
-            offset: 8,
-            size: 8,
-            ..
-         } if holds(values, base) => (data, len) = (true, true),
-         _ => {},
+   // The value and `cx`, which follows the window or takes its place.
+   for (cx, shape) in [(3, ValueArg::Borrowed), (2, ValueArg::Windowless)] {
+      let borrowed = [ix.isa.arg(1)?, ix.isa.arg(cx)?];
+      let (mut data, mut len, mut app) = (false, false, false);
+      track_args(ix, steps, borrowed, |step, [values, contexts]| {
+         match step.op {
+            Op::Load {
+               base,
+               offset,
+               size: 8,
+               ..
+            } if holds(values, base) => {
+               data |= offset == 8;
+               len |= offset == 16;
+            },
+            Op::LoadPair {
+               base,
+               offset: 8,
+               size: 8,
+               ..
+            } if holds(values, base) => (data, len) = (true, true),
+            _ => {},
+         }
+         app |= app_read(contexts, step);
+      });
+      if data && len && app {
+         return Some(shape);
       }
-      app |= app_read(contexts, step);
-   });
-   if data && len && app {
-      return Some(ValueArg::Borrowed);
    }
 
    // The data, the length and `cx`.
