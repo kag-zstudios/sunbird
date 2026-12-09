@@ -54,6 +54,11 @@ pub struct BuildExpiry {
 /// the tail the rewrite copies to its entry, read from the shipped code rather
 /// than assumed. Windows 0.1.0.2383 zeroes the tag on entry and branches past
 /// the tail, so there the tail goes over that branch.
+///
+/// Windows 2.0.101257 reaches only a sibling from there, which returns the
+/// next deadline in registers and no state, and the state function sits
+/// beside it in the callers they share: when nothing near has a tail, the
+/// dated functions' callers' callees are read too.
 pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
    let callees = |func: &Func<'_>| {
       func
@@ -68,14 +73,55 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
       .flat_map(callees)
       .collect::<Vec<_>>();
    near.extend(near.iter().flat_map(callees).collect::<Vec<_>>());
-   near.sort_unstable_by_key(|func| func.start);
-   near.dedup_by_key(|func| func.start);
-   let found = near
-      .iter()
-      .filter(|func| opens(&func.head(OPENING)))
-      .filter_map(|func| expiry(ix, func))
-      .collect::<Vec<_>>();
+   let near = unique(near);
+   let tails = |funcs: &[Func<'_>]| {
+      funcs
+         .iter()
+         .filter_map(|func| expiry(ix, func))
+         .collect::<Vec<_>>()
+   };
+   let first = dated(&near);
+   let mut found = tails(&first);
+   if found.is_empty() {
+      let siblings = first
+         .iter()
+         .flat_map(|func| func.callers().iter().flat_map(callees).collect::<Vec<_>>())
+         .filter(|func| !first.iter().any(|known| known.start == func.start))
+         .collect::<Vec<_>>();
+      found = tails(&dated(&unique(siblings)));
+   }
    crate::one("build expiry state", &found)
+}
+
+fn unique(mut funcs: Vec<Func<'_>>) -> Vec<Func<'_>> {
+   funcs.sort_unstable_by_key(|func| func.start);
+   funcs.dedup_by_key(|func| func.start);
+   funcs
+}
+
+/// Those of `funcs` that open on the channel and hold both day constants.
+fn dated<'ix>(funcs: &[Func<'ix>]) -> Vec<Func<'ix>> {
+   funcs
+      .iter()
+      .filter(|func| opens(&func.head(OPENING)) && dates(&func.steps()))
+      .copied()
+      .collect()
+}
+
+/// Whether `steps` hold the 14- and 7-day constants: x86 adds the 14 days to
+/// a register and compares with the 7; arm64 builds both with `mov` and
+/// `movk`.
+fn dates(steps: &[Step]) -> bool {
+   let holds = |want: u64| {
+      steps.iter().any(|step| {
+         match step.op {
+            Op::Imm { value, .. } | Op::Cmp { value, .. } => value == want,
+            Op::Offset { offset, .. } => u64::try_from(offset).is_ok_and(|offset| offset == want),
+            _ => false,
+         }
+      })
+   };
+   holds(EXPIRY) && holds(NAG)
 }
 
 /// A one-byte load of the channel, then a compare on it, or a compare of
@@ -98,18 +144,7 @@ fn opens(head: &[Step]) -> bool {
 
 fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
    let steps = func.steps();
-   // x86 adds the 14 days to a register and compares with the 7; arm64 builds
-   // both with `mov` and `movk`.
-   let holds = |want: u64| {
-      steps.iter().any(|step| {
-         match step.op {
-            Op::Imm { value, .. } | Op::Cmp { value, .. } => value == want,
-            Op::Offset { offset, .. } => u64::try_from(offset).is_ok_and(|offset| offset == want),
-            _ => false,
-         }
-      })
-   };
-   if !holds(EXPIRY) || !holds(NAG) {
+   if !dates(&steps) {
       return None;
    }
    let slot = ix.isa.slot()?;
