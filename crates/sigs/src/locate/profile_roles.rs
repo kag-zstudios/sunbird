@@ -3,12 +3,20 @@
 
 use std::collections::HashMap;
 
-use iced_x86::Mnemonic;
+use iced_x86::{
+   Decoder,
+   DecoderOptions,
+   Instruction,
+   Mnemonic,
+   OpKind,
+   Register,
+};
 use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Native,
@@ -62,6 +70,199 @@ pub fn expand_roles(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
    one_decoded("profile roles expanded byte", twice, |expanded| {
       patches(ix, &steps, &reads, expanded)
    })
+   .or_else(|err| cut_patches(ix, &func).map_err(|cut| format!("{err}, and {cut}")))
+}
+
+/// How many callers above the toggle the popout sits on Windows 101257: the
+/// toggle, the roles section, and the section's props.
+const DEPTH: usize = 3;
+
+/// The cut's helper is this short.
+const SHORT: usize = 0x200;
+
+/// Windows 101257 builds the toggle in a function of its own taking the
+/// expanded flag as an argument, and cuts the roles in a helper the popout
+/// passes that flag: `fn(out, roles, total, shown, gap: f32, expanded: bool)`,
+/// which keeps `expanded ? total : shown` roles and returns `total - shown`
+/// left out, under which the popout draws the toggle only when some are.
+///
+/// The patches make the helper keep every role, then leave none out. The
+/// first alone draws every role over the toggle, the second alone the cut
+/// list with no toggle.
+fn cut_patches(ix: &Index<'_>, toggle: &Func<'_>) -> Found<[CodePatch; 2]> {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("no roles cut helper off x86-64".to_owned());
+   }
+   let mut level = vec![toggle.start];
+   let mut seen = vec![toggle.start];
+   let mut found = Vec::new();
+   for _ in 0..DEPTH {
+      let callers = level
+         .iter()
+         .filter_map(|&start| ix.func(start).ok())
+         .flat_map(|func| func.callers().into_iter().map(|caller| caller.start))
+         .filter(|start| !seen.contains(start))
+         .collect::<Vec<_>>();
+      for &caller in &callers {
+         let Ok(func) = ix.func(caller) else {
+            continue;
+         };
+         let mut calls = func.calls();
+         calls.sort_unstable();
+         calls.dedup();
+         found.extend(calls.into_iter().filter_map(|callee| cut(ix, callee).ok()));
+      }
+      seen.extend(&callers);
+      level = callers;
+   }
+   found.sort_unstable_by_key(|patches| patches[0].site);
+   found.dedup_by_key(|patches| patches[0].site);
+   match found[..] {
+      [patches] => Ok(patches),
+      _ => Err(format!("the roles cut helper matched {} times", found.len())),
+   }
+}
+
+/// The patches for the cut helper at `start`: its `cmovne shown, total`
+/// after testing the expanded flag turned into a `cmovno`, which a `test`
+/// always takes, and the `mov left, total` before its `sub left, shown` made
+/// to copy `shown`.
+fn cut(ix: &Index<'_>, start: usize) -> Found<[CodePatch; 2]> {
+   let func = ix.func(start)?;
+   if func.start != start || func.size() > SHORT {
+      return Err(format!("{start:#x} is no short function"));
+   }
+   let (total, shown) = (gpr(ix, 2)?, gpr(ix, 3)?);
+   if total.number() >> 3 != shown.number() >> 3 {
+      return Err("the cut's counts differ in their REX bit".to_owned());
+   }
+   let insns = func
+      .steps()
+      .iter()
+      .filter_map(|step| decode(ix, step.at, step.len))
+      .collect::<Vec<_>>();
+   let reg = |insn: &Instruction, op: u32| {
+      (insn.op_kind(op) == OpKind::Register).then(|| insn.op_register(op))
+   };
+   let keep = insns
+      .windows(2)
+      .find(|pair| {
+         pair[0].mnemonic() == Mnemonic::Test
+            && reg(&pair[0], 0).is_some()
+            && reg(&pair[0], 0) == reg(&pair[0], 1)
+            && pair[1].mnemonic() == Mnemonic::Cmovne
+            && reg(&pair[1], 0) == Some(shown)
+            && reg(&pair[1], 1) == Some(total)
+      })
+      .map(|pair| pair[1])
+      .ok_or_else(|| format!("{start:#x} keeps no count on a flag"))?;
+   let left = insns
+      .windows(2)
+      .find(|pair| {
+         pair[0].mnemonic() == Mnemonic::Mov
+            && reg(&pair[0], 1) == Some(total)
+            && pair[1].mnemonic() == Mnemonic::Sub
+            && reg(&pair[1], 0) == reg(&pair[0], 0)
+            && reg(&pair[1], 1) == Some(shown)
+      })
+      .map(|pair| pair[0])
+      .ok_or_else(|| format!("{start:#x} counts no roles left out"))?;
+   let low = u8::try_from(shown.number() & 7).map_err(|err| err.to_string())?;
+   Ok([
+      rewrite(
+         ix,
+         &keep,
+         |bytes| {
+            let at = bytes.iter().position(|&byte| byte == 0x0F)? + 1;
+            (bytes.get(at) == Some(&0x45)).then_some((at, 0x41))
+         },
+         |after| {
+            after.mnemonic() == Mnemonic::Cmovno
+               && reg(after, 0) == Some(shown)
+               && reg(after, 1) == Some(total)
+         },
+      )?,
+      rewrite(
+         ix,
+         &left,
+         |bytes| {
+            // `mov r64, r/m64` with the source in ModRM's `rm` bits, or
+            // `mov r/m64, r64` with it in the `reg` bits.
+            let [rex, opcode, modrm] = *bytes else {
+               return None;
+            };
+            match opcode {
+               0x8B if rex & 0xF0 == 0x40 => Some((2, modrm & !7 | low)),
+               0x89 if rex & 0xF0 == 0x40 => Some((2, modrm & !0x38 | low << 3)),
+               _ => None,
+            }
+         },
+         |after| {
+            after.mnemonic() == Mnemonic::Mov
+               && reg(after, 0) == reg(&left, 0)
+               && reg(after, 1) == Some(shown)
+         },
+      )?,
+   ])
+}
+
+/// The 64-bit register of argument `index`.
+fn gpr(ix: &Index<'_>, index: usize) -> Found<Register> {
+   const GPRS: [Register; 16] = [
+      Register::RAX,
+      Register::RCX,
+      Register::RDX,
+      Register::RBX,
+      Register::RSP,
+      Register::RBP,
+      Register::RSI,
+      Register::RDI,
+      Register::R8,
+      Register::R9,
+      Register::R10,
+      Register::R11,
+      Register::R12,
+      Register::R13,
+      Register::R14,
+      Register::R15,
+   ];
+   let reg = ix
+      .isa
+      .arg(index)
+      .ok_or_else(|| format!("no argument register {index}"))?;
+   GPRS
+      .get(usize::from(reg))
+      .copied()
+      .ok_or_else(|| format!("argument register {reg} is no x86 register"))
+}
+
+fn decode(ix: &Index<'_>, at: usize, len: u8) -> Option<Instruction> {
+   let code = ix.image.read(at, usize::from(len))?;
+   Some(Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE).decode())
+}
+
+/// A one-byte patch of `insn`, at the offset and to the byte `change` picks
+/// from its bytes, which must decode to an instruction of the same length
+/// that `fits`.
+fn rewrite(
+   ix: &Index<'_>,
+   insn: &Instruction,
+   change: impl Fn(&[u8]) -> Option<(usize, u8)>,
+   fits: impl Fn(&Instruction) -> bool,
+) -> Found<CodePatch> {
+   let site = usize::try_from(insn.ip()).map_err(|err| err.to_string())?;
+   let bytes = ix
+      .image
+      .read(site, insn.len())
+      .ok_or_else(|| format!("{site:#x} is unmapped"))?;
+   let (at, byte) = change(bytes).ok_or_else(|| format!("no patch fits {site:#x}"))?;
+   let mut patched = bytes.to_vec();
+   patched[at] = byte;
+   let after = Decoder::with_ip(64, &patched, insn.ip(), DecoderOptions::NONE).decode();
+   if after.len() != insn.len() || !fits(&after) {
+      return Err(format!("the patch at {site:#x} decodes as {after}"));
+   }
+   CodePatch::at(ix, site + at, &[byte])
 }
 
 /// Both patches for the byte at `expanded`, read at the two `reads`.
