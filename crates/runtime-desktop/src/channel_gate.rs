@@ -65,10 +65,10 @@ pub enum Updater {
       expect(dead_code, reason = "only Windows and Linux stage Discord builds")
    )]
    Unmanaged,
-   /// Discord's own updater (macOS).
+   /// Discord's own updater (macOS, and Windows channel installs).
    #[cfg_attr(
-      not(any(target_os = "macos", test)),
-      expect(dead_code, reason = "only macOS leaves Discord to its own updater")
+      not(any(target_os = "macos", windows, test)),
+      expect(dead_code, reason = "Linux never leaves Discord to its own updater")
    )]
    Discord,
 }
@@ -177,6 +177,10 @@ fn update_first(updater: Updater, version: &str) -> String {
 
 #[cfg(any(windows, target_os = "linux"))]
 fn updater() -> Updater {
+   #[cfg(windows)]
+   if crate::discord_update::channel_install() {
+      return Updater::Discord;
+   }
    if crate::discord_update::can_download() {
       Updater::Sunbird
    } else {

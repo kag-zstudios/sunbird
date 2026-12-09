@@ -95,6 +95,9 @@ mod toolbar;
 mod user_link;
 mod user_panel;
 #[cfg(windows)]
+#[path = "../../inject/src/channel.rs"]
+mod channel;
+#[cfg(windows)]
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;

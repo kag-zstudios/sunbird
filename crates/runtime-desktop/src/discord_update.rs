@@ -184,6 +184,10 @@ pub enum State {
    /// can't be replaced (an `AppImage` is read-only).
    #[cfg(target_os = "linux")]
    Unmanaged,
+   /// Discord's own installer put this Discord in a channel folder, whose
+   /// builds its updater replaces and the launcher never installs into.
+   #[cfg(windows)]
+   ChannelInstall,
    Available(Distro),
    Downloading {
       distro:  Distro,
@@ -367,6 +371,15 @@ fn pinned() -> Result<State, String> {
    #[cfg(target_os = "linux")]
    if managed_root().is_none() {
       return Ok(State::Unmanaged);
+   }
+   #[cfg(windows)]
+   if channel_install() {
+      // `describe` reads the pins this keeps to say whether the build is
+      // tested. Without them the row still says who updates Discord.
+      if let Err(err) = discord_pins::fetch() {
+         log::warn!("discord pins: {err}");
+      }
+      return Ok(State::ChannelInstall);
    }
    let dir = staging()?;
    if dir.join(MANUAL).is_dir() {
@@ -806,9 +819,21 @@ pub fn restart() {
    }
 }
 
+/// Whether this Discord runs from a build of a Stable, PTB or Canary install,
+/// which the launcher starts but leaves to Discord's updater.
+#[cfg(windows)]
+#[must_use]
+pub fn channel_install() -> bool {
+   std::env::current_exe()
+      .is_ok_and(|exe| exe.parent().and_then(crate::channel::data_dir).is_some())
+}
+
 /// Where the launcher looks for staged builds.
 #[cfg(windows)]
 fn staging() -> Result<PathBuf, String> {
+   if channel_install() {
+      return Err("Discord's own updater picks this install's builds".to_owned());
+   }
    std::env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
       .map(|dir| PathBuf::from(dir).join("Sunbird").join("discord"))
@@ -1016,6 +1041,18 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
             )
             .trim_start()
             .to_owned(),
+            None,
+         )
+      },
+      #[cfg(windows)]
+      State::ChannelInstall => {
+         (
+            format!(
+               "{summary} Discord's own updater picks this install's builds, so Sunbird can't \
+                keep it on one it has tested."
+            )
+               .trim_start()
+               .to_owned(),
             None,
          )
       },

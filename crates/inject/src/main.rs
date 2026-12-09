@@ -26,6 +26,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)] mod channel;
 #[cfg(windows)] mod discord;
 #[cfg(windows)] mod http;
 #[cfg(any(windows, test))] mod loaders;
@@ -259,7 +260,7 @@ mod windows {
       let name = exe.file_name().unwrap_or_default();
       let want = exe.as_os_str().to_string_lossy().to_lowercase();
       let channel = |exe: &Path| {
-         let root = crate::discord::channel_root(exe.parent()?)?;
+         let root = crate::channel::root(exe.parent()?)?;
          Some(root.as_os_str().to_string_lossy().to_lowercase())
       };
       let want_channel = channel(exe);
@@ -524,11 +525,11 @@ mod windows {
       if let Some(app) = crate::discord::app_in(&saved) {
          return Some(app);
       }
-      // The saved install's build could not be resolved: its directory list
-      // may be unreadable while its known files still open. Keep it as long as
-      // it is still on disk, rather than discovering and launching a different
-      // install; only a saved path that is gone falls through to discovery.
-      saved.exists().then_some(saved)
+      // A saved channel install whose builds can't be listed (Windows lets
+      // known files open without list access) stays picked, rather than
+      // discovering and launching a different install. Any other saved path
+      // without Phoenix falls through to discovery.
+      saved.join("Update.exe").is_file().then_some(saved)
    }
 
    fn save_app(home: &Path, app: &Path) {

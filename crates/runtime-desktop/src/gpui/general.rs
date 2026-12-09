@@ -596,6 +596,8 @@ fn discord_row(b: &Builder) -> RawDiv {
       State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       #[cfg(target_os = "linux")]
       State::Unmanaged => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
+      #[cfg(windows)]
+      State::ChannelInstall => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
       State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
       State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),
