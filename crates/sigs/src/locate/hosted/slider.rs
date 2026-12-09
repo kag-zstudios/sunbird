@@ -25,6 +25,7 @@ use crate::{
       fields,
       hosted::{
          Stored,
+         all_calls,
          anchored_calls,
          empty_vec,
          extent,
@@ -94,25 +95,40 @@ pub struct StateLayout {
 /// The builders, or `None` on a build that inlines `new`, which then has
 /// none to call.
 pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
-   let (page, hit, calls) = anchored_calls(ix, ANCHOR)?;
-   if inlined(ix, &page, hit) {
-      return Ok(None);
-   }
-   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
-   let new = calls
-      .iter()
-      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .ok_or_else(|| format!("{page:?} doesn't make a Slider"))?
-      .callee;
    let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
-   let built = extent(ix, new, 8)?;
-   if built > size {
-      return Err(format!(
-         "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
-      ));
+   let candidates = match anchored_calls(ix, ANCHOR) {
+      Ok((page, hit, calls)) => {
+         if inlined(ix, &page, hit) {
+            return Ok(None);
+         }
+         let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
+         let new = calls
+            .iter()
+            .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
+            .ok_or_else(|| format!("{page:?} doesn't make a Slider"))?
+            .callee;
+         vec![new]
+      },
+      // Canary 2.0.101223 dropped the theme menu's saturation slider.
+      Err(_) => literal_id_calls(ix, into_any),
+   };
+   let mut errors = Vec::new();
+   let mut found = Vec::new();
+   for new in candidates {
+      match builders(ix, new, size) {
+         Ok(builders) if !found.iter().any(|&(other, _)| other == new) => {
+            found.push((new, builders));
+         },
+         Ok(_) => {},
+         Err(err) => errors.push(err),
+      }
    }
-   let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
-   let (percent, no_bubble) = flags(ix, new)?;
+   let (new, (marks, percent, no_bubble)) = match found[..] {
+      [one] => one,
+      [] if errors.is_empty() => return Err("no page makes a Slider".to_owned()),
+      [] => return Err(errors.join("; ")),
+      _ => return Err(format!("{} functions build a Slider", found.len())),
+   };
    let (state_new, state) = state_new(ix)?;
    Ok(Some(Slider {
       new,
@@ -124,6 +140,53 @@ pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
       state_new,
       state,
    }))
+}
+
+/// What `new` fills: the marks `Vec`, then the `percent` and `no_bubble`
+/// flags, if it builds no more than a `size`-byte Slider.
+fn builders(ix: &Index<'_>, new: usize, size: usize) -> Found<(usize, usize, usize)> {
+   let built = extent(ix, new, 8)?;
+   if built > size {
+      return Err(format!(
+         "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
+      ));
+   }
+   let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
+   let (percent, no_bubble) = flags(ix, new)?;
+   Ok((marks, percent, no_bubble))
+}
+
+/// The functions the callers of the Slider's `into_any_element` call with a
+/// literal element id and its length, which `Slider::new` takes first.
+fn literal_id_calls(ix: &Index<'_>, into_any: usize) -> Vec<usize> {
+   /// Element ids are short kebab-case literals.
+   const MOST: u64 = 64;
+   let is_id = |at: usize, len: u64| {
+      let Ok(len) = usize::try_from(len) else {
+         return false;
+      };
+      ix.image.read(at, len).is_some_and(|bytes| {
+         bytes
+            .iter()
+            .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+      })
+   };
+   let Ok(into_any) = ix.func(into_any) else {
+      return Vec::new();
+   };
+   let mut found = into_any
+      .callers()
+      .into_iter()
+      .flat_map(|page| all_calls(ix, &page))
+      .filter(|call| {
+         matches!((call.args[0], call.args[1]), (Val::Addr(at), Val::Imm(len))
+            if (1..=MOST).contains(&len) && is_id(at, len))
+      })
+      .map(|call| call.callee)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   found
 }
 
 /// `new`'s run of 8 `bool`s, zeroed but for the last, `percent`: the first
