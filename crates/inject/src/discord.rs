@@ -69,14 +69,62 @@ pub fn phoenix(app: &Path) -> Option<PathBuf> {
 }
 
 /// The folder holding Phoenix's executable in `dir`: its `app` for an install
-/// folder like the official installer's, else `dir` itself.
+/// folder like the official installer's, `dir` itself, else the current
+/// build of a Discord channel install (`%LOCALAPPDATA%\DiscordCanary`).
 pub fn app_in(dir: &Path) -> Option<PathBuf> {
    let app = dir.join("app");
    if phoenix(&app).is_some() {
       Some(app)
+   } else if phoenix(dir).is_some() {
+      Some(dir.to_owned())
    } else {
-      phoenix(dir).map(|_| dir.to_owned())
+      channel_build(dir)
    }
+}
+
+/// Prefix of the build folders Discord's own updater unpacks beside
+/// `Update.exe` in the Stable, PTB and Canary installs.
+const BUILD_PREFIX: &str = "phoenix-";
+
+/// The newest Phoenix build folder (`phoenix-2.0.101223`) in a channel
+/// install. Discord's updater adds a folder per build, so the newest is the
+/// one it starts.
+fn channel_build(dir: &Path) -> Option<PathBuf> {
+   fs::read_dir(dir)
+      .ok()?
+      .flatten()
+      .filter_map(|entry| {
+         let version = parts(entry.file_name().to_str()?.strip_prefix(BUILD_PREFIX)?)?;
+         Some((version, entry.path()))
+      })
+      .filter(|(_, app)| phoenix(app).is_some())
+      .max_by(|a, b| a.0.cmp(&b.0))
+      .map(|(_, app)| app)
+}
+
+/// The channel install holding `app` when Discord's own updater manages it,
+/// so starts follow its updates and Sunbird never swaps builds into it.
+pub fn channel_root(app: &Path) -> Option<&Path> {
+   let name = app.file_name()?.to_str()?;
+   parts(name.strip_prefix(BUILD_PREFIX)?)?;
+   app.parent().filter(|root| channel_build(root).is_some())
+}
+
+/// Phoenix's data folder for `app`, which holds `store/<account>` and
+/// Sunbird's home: `phoenix` in a channel install, else the official
+/// installer's `%LOCALAPPDATA%\DiscordPhoenix`. The loader's `home` in
+/// `crates/loader/src/lib.rs` resolves the same folder from the inside.
+pub fn data_dir(local: &Path, app: &Path) -> PathBuf {
+   channel_root(app).map_or_else(|| local.join("DiscordPhoenix"), |root| root.join(DATA))
+}
+
+/// A channel install's data folder, beside its `phoenix-<version>` builds.
+const DATA: &str = "phoenix";
+
+/// What to save for `app`: its channel install, whose newest build later
+/// starts resolve, else `app` itself.
+pub fn saved_path(app: &Path) -> &Path {
+   channel_root(app).unwrap_or(app)
 }
 
 /// Every Phoenix install directly under `local` or `local\Programs` (where
@@ -122,6 +170,10 @@ fn packaged(app: &Path) -> Option<PathBuf> {
 /// `manual` directory swaps in regardless of version or channel. A failed move
 /// puts every file back.
 pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
+   // Discord's own updater owns a channel install's builds.
+   if channel_root(app).is_some() {
+      return Ok(());
+   }
    let dir = home.join("discord");
    let manual = dir.join(MANUAL);
    if manual.is_dir() {
@@ -172,11 +224,15 @@ fn newest_staged(dir: &Path) -> Option<(Vec<u32>, PathBuf)> {
 /// build, else the installed one. `None` for a developer-picked `manual`
 /// build, or when neither version reads, which the newest loader gets.
 pub fn effective(home: &Path, app: &Path) -> Option<String> {
+   let installed = client(app).and_then(|exe| installed(&exe));
+   // `apply` never swaps a staged build into a channel install.
+   if channel_root(app).is_some() {
+      return installed.map(|version| crate::version_info::display(&version));
+   }
    let dir = home.join("discord");
    if dir.join(MANUAL).is_dir() {
       return None;
    }
-   let installed = client(app).and_then(|exe| installed(&exe));
    let staged = newest_staged(&dir).map(|(version, _)| version);
    let version = match (installed, staged) {
       (Some(installed), Some(staged)) => installed.max(staged),
@@ -302,6 +358,48 @@ mod tests {
       assert_eq!(installs(&local), [official, script]);
       assert_eq!(phoenix(&electron), None);
       assert_eq!(phoenix(&squirrel), None);
+      fs::remove_dir_all(local).unwrap();
+   }
+
+   #[test]
+   fn finds_channel_installs_newest_build() {
+      let local = std::env::temp_dir().join(format!("sunbird-channels-{}", std::process::id()));
+      let canary = local.join("DiscordCanary");
+      let (old, new) = (canary.join("phoenix-2.0.101209"), canary.join("phoenix-2.0.101223"));
+      let electron = canary.join("app-1.0.1413");
+      let ptb = local.join("DiscordPTB");
+      for dir in [&old, &new, &electron, &ptb.join("app-1.0.1237")] {
+         fs::create_dir_all(dir).unwrap();
+      }
+      for file in [
+         canary.join("Update.exe"),
+         old.join("DiscordCanary.exe"),
+         old.join("discord_media.exe"),
+         new.join("DiscordCanary.exe"),
+         new.join("discord_media.exe"),
+         electron.join("DiscordCanary.exe"),
+         ptb.join("Update.exe"),
+      ] {
+         fs::write(file, "").unwrap();
+      }
+      // An Electron-only channel (PTB here) holds no Phoenix.
+      assert_eq!(installs(&local), [new.clone()]);
+      assert_eq!(app_in(&canary), Some(new.clone()));
+      assert_eq!(app_in(&new), Some(new.clone()));
+      assert_eq!(channel_root(&new), Some(canary.as_path()));
+      assert_eq!(saved_path(&new), canary);
+      assert_eq!(data_dir(&local, &new), canary.join("phoenix"));
+      assert_eq!(
+         data_dir(&local, &local.join(r"DiscordPhoenix\app")),
+         local.join("DiscordPhoenix")
+      );
+      // A partial unpack is not a build.
+      fs::create_dir_all(canary.join("phoenix-2.0.101300.partial")).unwrap();
+      assert_eq!(app_in(&canary), Some(new.clone()));
+      // Not a channel install: saved as is.
+      let lone = local.join("phoenix-2.0.1");
+      fs::create_dir_all(&lone).unwrap();
+      assert_eq!(saved_path(&lone), lone);
       fs::remove_dir_all(local).unwrap();
    }
 

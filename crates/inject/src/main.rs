@@ -497,13 +497,14 @@ mod windows {
 
    /// The saved Discord install, while it still holds Phoenix.
    fn saved_app(home: &Path) -> Option<PathBuf> {
-      let app = PathBuf::from(fs::read_to_string(home.join(DISCORD_FILE)).ok()?.trim());
-      crate::discord::phoenix(&app).map(|_| app)
+      let saved = PathBuf::from(fs::read_to_string(home.join(DISCORD_FILE)).ok()?.trim());
+      crate::discord::app_in(&saved)
    }
 
    fn save_app(home: &Path, app: &Path) {
+      let saved = crate::discord::saved_path(app);
       let _ = fs::create_dir_all(home)
-         .and_then(|()| fs::write(home.join(DISCORD_FILE), app.as_os_str().as_encoded_bytes()));
+         .and_then(|()| fs::write(home.join(DISCORD_FILE), saved.as_os_str().as_encoded_bytes()));
    }
 
    /// The folder holding Discord's executable: `--discord`'s, saved when this
@@ -720,19 +721,18 @@ mod windows {
       })
    }
 
-   /// `launcher.conf` in Sunbird's home, which its settings write
-   /// (`crates/runtime-desktop/src/config.rs`).
-   fn conf_path(local: &Path) -> PathBuf {
-      local
-         .join("DiscordPhoenix")
+   /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
+   /// settings write (`crates/runtime-desktop/src/config.rs`).
+   fn conf_path(local: &Path, app: &Path) -> PathBuf {
+      crate::discord::data_dir(local, app)
          .join("sunbird")
          .join("launcher.conf")
    }
 
    /// The channel to update from: the one asked for, saved first so
    /// Sunbird's settings and later starts follow it, or the saved one.
-   fn channel(local: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
-      let path = conf_path(local);
+   fn channel(local: &Path, app: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
+      let path = conf_path(local, app);
       let conf = match fs::read_to_string(&path) {
          Ok(conf) => conf,
          Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -1036,7 +1036,7 @@ mod windows {
       self_updated: bool,
       asked: Option<Channel>,
    ) -> misstep::Result<Option<PathBuf>> {
-      let channel = channel(local, asked)?;
+      let channel = channel(local, app, asked)?;
       fs::create_dir_all(home)?;
       let launcher = home.join("sunbird.exe");
       // What the last self-update moved aside, once that launcher exited.
@@ -1057,7 +1057,7 @@ mod windows {
          let _ = crate::shortcuts::route(app, &launcher);
       }
       let dll = home.join("phoenix.dll");
-      let auto = auto_update(local);
+      let auto = auto_update(local, app);
       let installed = fs::read_to_string(home.join("version.txt")).unwrap_or_default();
       let switching = Channel::of_version(installed.trim()) != channel;
       // A missing DLL is always downloaded, whatever the setting says.
@@ -1188,8 +1188,8 @@ mod windows {
 
    /// Whether `launcher.conf`, which Sunbird's settings write into its home
    /// (`crates/runtime-desktop/src/config.rs`), leaves updates on.
-   fn auto_update(local: &Path) -> bool {
-      fs::read_to_string(conf_path(local)).map_or(true, |text| auto_update_in(&text))
+   fn auto_update(local: &Path, app: &Path) -> bool {
+      fs::read_to_string(conf_path(local, app)).map_or(true, |text| auto_update_in(&text))
    }
 
    fn auto_update_in(conf: &str) -> bool {

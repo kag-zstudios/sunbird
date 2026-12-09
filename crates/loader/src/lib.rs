@@ -256,12 +256,25 @@ fn home() -> PathBuf {
    }
    #[cfg(windows)]
    {
-      // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
-      // parent matches Phoenix's `store/<account>/cache.sqlite` root.
-      let base = env::var_os("LOCALAPPDATA")
-         .filter(|dir| !dir.is_empty())
-         .map_or_else(env::temp_dir, PathBuf::from);
-      base.join("DiscordPhoenix").join("sunbird")
+      // Sits directly under Phoenix's data folder so its parent matches the
+      // `store/<account>/cache.sqlite` root: `phoenix` beside the
+      // `phoenix-<version>` build running in a channel install
+      // (`%LOCALAPPDATA%\DiscordCanary`), else the official installer's
+      // `%LOCALAPPDATA%\DiscordPhoenix`. The launcher's `discord::data_dir`
+      // resolves the same folder from outside.
+      let channel = env::current_exe().ok().and_then(|exe| {
+         let build = exe.parent()?;
+         build.file_name()?.to_str()?.starts_with("phoenix-").then_some(())?;
+         Some(build.parent()?.join("phoenix")).filter(|data| data.is_dir())
+      });
+      channel
+         .unwrap_or_else(|| {
+            env::var_os("LOCALAPPDATA")
+               .filter(|dir| !dir.is_empty())
+               .map_or_else(env::temp_dir, PathBuf::from)
+               .join("DiscordPhoenix")
+         })
+         .join("sunbird")
    }
 }
 
