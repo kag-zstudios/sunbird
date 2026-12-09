@@ -12,6 +12,7 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Op,
@@ -35,11 +36,38 @@ pub struct UserPanel {
    pub wrapper: usize,
 }
 
-/// The user panel render: the one function naming both the `user-panels` stack
-/// and the `user-panel-avatar`, with one caller (the user panel view), so a
-/// shared helper is never taken.
+/// The user panel render: the one function naming the `user-panels` stack,
+/// with one caller (the user panel view) so a shared helper is never taken,
+/// and one call wrapping the finished stack.
+///
+/// 2.0.101257 also has `user-panels-card` and `user-panels-host` ids, and a
+/// function loading a literal packed just before `user-panels`, which only
+/// the call shape tells apart.
 pub fn user_panels(ix: &Index<'_>) -> Found<UserPanel> {
-   let render = ix.literal(b"user-panels").one("user panel render")?;
+   let renders = ix.literal(b"user-panels");
+   let mut found = Vec::new();
+   let mut misses = Vec::new();
+   for render in renders.iter() {
+      match user_panel(ix, render) {
+         Ok(panel) => found.push(panel),
+         Err(err) => misses.push(err),
+      }
+   }
+   match found[..] {
+      [panel] => Ok(panel),
+      [] if renders.len() == 1 => Err(misses.swap_remove(0)),
+      _ => {
+         Err(format!(
+            "user panel render matched {} of {} functions: {}",
+            found.len(),
+            renders.len(),
+            misses.join("; ")
+         ))
+      },
+   }
+}
+
+fn user_panel(ix: &Index<'_>, render: &Func<'_>) -> Found<UserPanel> {
    let callers = render.callers();
    let count = callers.iter().count();
    if count != 1 {
