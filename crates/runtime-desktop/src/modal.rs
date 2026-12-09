@@ -510,12 +510,16 @@ type SetValueFn = unsafe extern "C" fn(*mut c_void, *const RawString, *mut c_voi
 /// passes the `&String`'s data and length instead.
 type SetValuePromotedFn =
    unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut c_void, *mut RawContext);
+/// `FieldState::set_value(&mut self, value: &String, cx)`, where the build
+/// takes no window.
+type SetValueWindowlessFn = unsafe extern "C" fn(*mut c_void, *const RawString, *mut RawContext);
 
 /// `FieldState::set_value` in the shape this build takes its value.
 #[derive(Clone, Copy)]
 enum SetValue {
    Borrowed(SetValueFn),
    Promoted(SetValuePromotedFn),
+   Windowless(SetValueWindowlessFn),
 }
 /// `App::update_entity` behind `dyn FnMut(&mut dyn Any, &mut App)`: the
 /// entity, its type name for lease panics, and the closure.
@@ -2275,6 +2279,11 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
                            tf.set_value,
                         ))
                      },
+                     ValueArg::Windowless => {
+                        SetValue::Windowless(std::mem::transmute::<usize, SetValueWindowlessFn>(
+                           tf.set_value,
+                        ))
+                     },
                   },
                   update_entity_dyn:   std::mem::transmute::<usize, UpdateEntityDynFn>(
                      tf.update_entity_dyn,
@@ -2526,6 +2535,9 @@ unsafe extern "C" fn set_value_trampoline(
             SetValue::Promoted(set_value) => {
                let value = &*env.value;
                set_value(field, value.ptr, value.len, env.window, &raw mut ctx);
+            },
+            SetValue::Windowless(set_value) => {
+               set_value(field, env.value, &raw mut ctx);
             },
          }
          // `weak_drop` takes the `Weak` inside the `WeakEntity`, as Discord
