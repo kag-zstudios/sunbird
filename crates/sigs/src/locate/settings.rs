@@ -51,7 +51,9 @@ pub struct SettingsLabel {
 /// builds place them apart, and Linux builds after 2233 drop `DESKTOP_`.
 /// Development builds (2.0.100825) name the page `Phoenix Dev`, id
 /// `DESKTOP_PHOENIX_DEV`, while Windows and macOS System page names carry a
-/// plain `PhoenixPHOENIX` that only lacks Language & Time.
+/// plain `PhoenixPHOENIX` that only lacks Language & Time. 2.0.101257 loads
+/// both a plain `Phoenix` page and `Phoenix Dev` here, and the one taken is
+/// the last gated page's, see [`settings_visibility`].
 pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
    const NAME: &[u8] = b"Phoenix";
    const DEV: &[u8] = b" Dev";
@@ -87,6 +89,20 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
          }
       }
    }
+   found.sort_unstable();
+   found.dedup();
+   // 2.0.101257 names both a plain Phoenix page (16) and Phoenix Dev (25) in
+   // the one function, so keep the pair the last gated page's case loads.
+   if found.len() > 1 {
+      let page = settings_visibility(ix)?
+         .first()
+         .map(VisibilityGuard::page)
+         .ok_or("no settings visibility guard")?;
+      found.retain(|&(name, id, _, func)| {
+         case_loads(ix, func, page)
+            .is_some_and(|loads| loads.contains(&name) && loads.contains(&id))
+      });
+   }
    let (name, id, suffix, func) = only(found, "settings label loader")?;
    Ok(SettingsLabel {
       name,
@@ -94,6 +110,48 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
       suffix,
       func,
    })
+}
+
+/// What the page-name function's case for `page` loads before it leaves the
+/// case. x86 switches through a table of `i32` offsets from the table, read
+/// right after its address is formed.
+fn case_loads(ix: &Index<'_>, func: usize, page: u8) -> Option<Vec<usize>> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return None;
+   }
+   let func = ix.function(func)?;
+   let steps = func.steps();
+   let table = steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Addr { reg, target } = step.op else {
+         return None;
+      };
+      steps[at + 1..]
+         .iter()
+         .take(3)
+         .any(|step| {
+            matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
+         })
+         .then_some(target)
+   })?;
+   let entry = ix.image.read(table + 4 * usize::from(page), 4)?;
+   let offset = i32::from_le_bytes(entry.try_into().ok()?);
+   let case = table.checked_add_signed(isize::try_from(offset).ok()?)?;
+   if !(func.start..func.end).contains(&case) {
+      return None;
+   }
+   let block = crate::index::op::decode(ix.image, ix.isa, case, func.end);
+   Some(
+      block
+         .iter()
+         .take_while(|step| !matches!(step.op, Op::Jump(_) | Op::Branch(_) | Op::Ret))
+         .filter_map(|step| {
+            match step.op {
+               Op::Addr { target, .. } => Some(target),
+               _ => None,
+            }
+         })
+         .collect(),
+   )
 }
 
 /// Whether the byte at `at` carries on a sentence, as in 2.0.3's Phoenix page
