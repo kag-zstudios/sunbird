@@ -414,6 +414,8 @@ pub fn message_json(ix: &Index<'_>) -> Found<MessageJson> {
 /// a flag its one wrapper computes from the message before tail-jumping in
 /// with the other two untouched, so that wrapper takes the two arguments
 /// [`MessageJson::to_value`] and [`MessageWriter::serialize`] are called with.
+/// 101257's wrapper is a leaf outside `.pdata`, whose bounds run on into the
+/// padding after its jump.
 fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
    const WRAPPER: usize = 0x20;
    let (Some(first), Some(second), Some(flag)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2))
@@ -423,12 +425,18 @@ fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
    let wrappers = serialize
       .callers()
       .filter(|func| {
-         let steps = func.steps();
+         let mut steps = func.steps();
+         if let Some(end) = steps
+            .iter()
+            .position(|step| matches!(step.op, Op::Jump(_) | Op::Ret))
+         {
+            steps.truncate(end + 1);
+         }
          let Some((last, body)) = steps.split_last() else {
             return false;
          };
          let writes = body.iter().fold(0_u32, |mask, step| mask | step.writes);
-         func.size() <= WRAPPER
+         last.at + usize::from(last.len) - func.start <= WRAPPER
             && last.op == Op::Jump(serialize.start)
             && !body.iter().any(flow::calls)
             && writes & 1 << flag != 0
@@ -450,14 +458,15 @@ fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
 }
 
 /// `<Message as Serialize>::serialize` into a `serde_json` writer, and the
-/// allocator's free for the bytes it writes, which arm64 builds call in place
-/// of [`MessageJson`].
+/// allocator's free for the bytes it writes.
+///
+/// arm64 builds and x86 builds without a `to_value::<Message>` (2.0.101257)
+/// call it in place of [`MessageJson`].
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageWriter {
-   /// `fn(x0 &Message, x1 &mut Serializer<&mut Vec<u8>>) -> x0
-   /// Option<Box<Error>>`.
+   /// `fn(&Message, &mut Serializer<&mut Vec<u8>>) -> Option<Box<Error>>`.
    pub serialize:  usize,
-   /// `__rust_dealloc(x0 ptr, x1 size, x2 align)`.
+   /// `__rust_dealloc(ptr, size, align)`.
    pub dealloc:    usize,
    /// The message's id, the first field it writes.
    pub message_id: usize,
@@ -467,8 +476,9 @@ pub struct MessageWriter {
 ///
 /// The serializer is the one function loading `"mention_everyone"` whose
 /// first strings are `{` and the `id` key, with `channel_id` and `guild_id`
-/// keys and no `kind`. It moves its base once (`ldr xT, [xB, #w]!`)
-/// and passes `&message.id` as `add x3, xB, #id`.
+/// keys and no `kind`. On arm64 it moves its base once (`ldr xT, [xB, #w]!`)
+/// and passes `&message.id` as `add x3, xB, #id`; on x86 it forms
+/// `&message.id` off its first argument next to the `id` key.
 pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
    let mut loaders = ix
       .text(b"mention_everyone")
@@ -484,19 +494,94 @@ pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
    let &[(serialize, message_id)] = found.as_slice() else {
       return Err(format!("{} Message serializers", found.len()));
    };
-   Ok(MessageWriter {
-      serialize: entry(ix, &ix.func(serialize)?)?,
-      dealloc: dealloc(ix).or_else(|err| {
+   let serialize = entry(ix, &ix.func(serialize)?)?;
+   let dealloc = if matches!(ix.isa, Isa::X86_64 { .. }) {
+      super::http::http_transport(ix)?
+         .host_dealloc
+         .ok_or("the host's __rust_dealloc not found")?
+   } else {
+      dealloc(ix).or_else(|err| {
          // Newer macOS builds' string drops don't single it out.
          let gpui = super::gpui::gpui(ix).map_err(|_| err)?;
          super::http::host_allocator(ix, gpui.alloc_or_oom).map(|(_, dealloc)| dealloc)
-      })?,
+      })?
+   };
+   Ok(MessageWriter {
+      serialize,
+      dealloc,
       message_id,
    })
 }
 
 /// `(func, message_id)` when `func` is the serializer.
 fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
+   if matches!(ix.isa, Isa::X86_64 { .. }) {
+      x86_serializer(ix, func)
+   } else {
+      arm64_serializer(ix, func)
+   }
+}
+
+/// Whether a serializer's strings, in load order, open with `{` and the `id`
+/// key and hold the keys of the `Message` model with no `kind`.
+fn message_keys(strings: &[&[u8]]) -> bool {
+   let [open, id, ..] = strings else {
+      return false;
+   };
+   let has = |key: &[u8]| strings.iter().any(|text| text.starts_with(key));
+   open.starts_with(b"{")
+      && id.starts_with(b"id")
+      && has(b"channel_id")
+      && has(b"guild_id")
+      && !has(b"kind")
+}
+
+/// The x86 serializer, which forms `&message.id` off its first argument
+/// within a few steps of loading the `id` key.
+fn x86_serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
+   const NEAR: usize = 6;
+   let message = ix.isa.arg(0)?;
+   let code = func.flat_steps();
+   let loads = code
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Addr { target, .. } => Some((at, ix.image.read(target, 16)?)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let strings = loads.iter().map(|&(_, text)| text).collect::<Vec<_>>();
+   if !message_keys(&strings) {
+      return None;
+   }
+   let id_at = loads[1].0;
+   let mut fields = Vec::new();
+   flow::follow(ix.isa, &code, message, |step, holds| {
+      if let Op::Offset { base, offset, .. } = step.op
+         && holds(base)
+         && FIELD.contains(&offset)
+      {
+         fields.push((step.at, offset));
+      }
+   });
+   let near = id_at.saturating_sub(NEAR)..id_at + NEAR;
+   let field = code
+      .iter()
+      .enumerate()
+      .filter(|(at, _)| near.contains(at))
+      .filter_map(|(at, step)| {
+         let &(_, offset) = fields.iter().find(|&&(site, _)| site == step.at)?;
+         Some((at.abs_diff(id_at), offset))
+      })
+      .min_by_key(|&(distance, _)| distance)?
+      .1;
+   Some((func.start, usize::try_from(field).ok()?))
+}
+
+/// The arm64 serializer, whose strings are `adrp`+`add` pairs.
+fn arm64_serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
    let code = func.flat_steps();
    let loads = code
       .iter()

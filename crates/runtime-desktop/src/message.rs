@@ -1,6 +1,8 @@
 //! A message's JSON from Discord's own memory, through the
 //! `serde_json::to_value::<Message>` Phoenix runs to store it, so a plugin
 //! sees the message it clicked even when Phoenix has not cached it yet.
+//! Builds without that `to_value` (arm64, and x86 since 2.0.101257) go
+//! through [`writer`], the `Serialize` impl writing JSON bytes.
 //!
 //! The `serde_json::Value` that returns is read in place: Discord's
 //! `serde_json` keeps object keys in insertion order (`IndexMap`), so the JSON
@@ -42,7 +44,8 @@ struct Bucket {
    value: usize,
 }
 
-/// Locates `to_value` and the drop glue from `prepare`.
+/// Locates `to_value` and the drop glue from `prepare`, or the writer when
+/// this build has no `to_value`.
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
    match crate::located::get("message::message_json", || message::message_json(ix)) {
       Ok(found) => {
@@ -56,7 +59,10 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
          });
          log::info!("message json: to_value @ {:#x}", found.to_value);
       },
-      Err(err) => log::warn!("message json: {err}, message actions read the cache"),
+      Err(err) => {
+         log::info!("message json: {err}, trying the writer");
+         writer::install(ix);
+      },
    }
 }
 
@@ -67,11 +73,10 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 ///
 /// `message` points to a live `Message` for the whole call.
 pub unsafe fn json(message: *const u8, id: u64) -> Option<String> {
-   if !crate::X86_CODE {
+   let Some(&(to_value, drop_value)) = FNS.get() else {
       // SAFETY: the caller's guarantee.
       return unsafe { writer::json(message, id) };
-   }
-   let &(to_value, drop_value) = FNS.get()?;
+   };
    let mut slot: Slot = [0; 16];
    // SAFETY: `slot` is larger than `Result<Value, Error>`, `message` is live.
    unsafe { to_value(&raw mut slot, message) };
@@ -240,8 +245,9 @@ fn write_value(out: &mut String, value: *const u8, bucket: Bucket, depth: usize)
    Some(())
 }
 
-/// macOS Phoenix: the message written by its own `Serialize` into a `Vec`
-/// Discord's allocator grows, and freed by that allocator.
+/// arm64 and x86 builds without `to_value`: the message written by its own
+/// `Serialize` into a `Vec` Discord's allocator grows, and freed by that
+/// allocator.
 pub mod writer {
    use std::{
       ffi::c_void,
@@ -264,15 +270,15 @@ pub mod writer {
 
    static WRITER: OnceLock<(SerializeFn, DeallocFn, usize)> = OnceLock::new();
 
-   /// Locates the writer using the warm arm64 reference index during startup.
-   #[cfg(arm64_desktop)]
+   /// Locates the writer, during startup on arm64 and after `to_value` was
+   /// not found on x86.
    pub fn install(ix: &crate::located::LazyIndex<'_>) {
       match crate::located::get("message::message_writer", || {
          phoenix_sigs::locate::message::message_writer(ix)
       }) {
          Ok(found) => {
             // SAFETY: shape-checked by `sigs`, with these Rust-ABI
-            // signatures, which arm64 passes like the C ABI.
+            // signatures, which arm64 and x86-64 pass like the C ABI.
             let _ = WRITER.set(unsafe {
                (
                   std::mem::transmute::<usize, SerializeFn>(found.serialize),
