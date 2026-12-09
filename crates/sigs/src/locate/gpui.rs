@@ -1149,28 +1149,64 @@ fn view_stack(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
    Some((usize::try_from(ptr).ok()?, usize::try_from(len).ok()?))
 }
 
-fn verify_composer_args(ix: &Index<'_>, current_view: usize) -> Found<()> {
+/// Where the composer's render takes its Window and Context, as indexes
+/// into its integer arguments past the return slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerArgs {
+   pub window: usize,
+   pub cx:     usize,
+}
+
+/// The layouts seen so far: Window and Context fourth and fifth, then third
+/// and fourth from Canary 2.0.101257, which passes one argument fewer.
+const COMPOSER_ARGS: [ComposerArgs; 2] =
+   [ComposerArgs { window: 3, cx: 4 }, ComposerArgs { window: 2, cx: 3 }];
+
+/// The composer render's [`ComposerArgs`]: the slot whose first word it
+/// reads as the Context's App, and the Window slot, which it calls
+/// `Window::current_view` on or passes ahead of that App as GPUI's `(window,
+/// cx)` pair (Canary 2.0.101257 calls no `current_view` there).
+pub(super) fn verify_composer_args(ix: &Index<'_>, current_view: usize) -> Found<ComposerArgs> {
    let render = ix.func(super::composer::composer_buttons(ix)?)?;
    let window = ix.isa.arg(0).ok_or("composer window ABI")?;
-   let (window_in, context_in) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
-      (Expr::Stack(0x28).field(0, 8), Expr::Stack(0x30).field(0, 8))
-   } else {
-      (
-         Expr::Arg(ix.isa.slot_arg(3).ok_or("composer Window slot")?),
-         Expr::Arg(ix.isa.slot_arg(4).ok_or("composer Context slot")?),
-      )
-   };
-   let mut calls_view = false;
-   let mut reads_context = false;
+   let app = ix.isa.arg(1).ok_or("composer App ABI")?;
    let steps = render.flat_steps();
-   trace(ix, &steps[..steps.len().min(160)], |step, regs| {
-      calls_view |= step.op == Op::Call(current_view) && regs.get(window) == window_in;
-      reads_context |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. }
-         if regs.get(base) == context_in);
-   });
-   (calls_view && reads_context)
-      .then_some(())
-      .ok_or_else(|| "composer Window/Context arguments changed".to_owned())
+   let steps = &steps[..steps.len().min(160)];
+   let incoming = |index: usize| match (ix.isa, ix.isa.slot_arg(index)) {
+      (_, Some(reg)) => Some(Expr::Arg(reg)),
+      (Isa::X86_64 { win64: true }, None) => {
+         let offset = 0x28 + 8 * isize::try_from(index.checked_sub(3)?).ok()?;
+         Some(Expr::Stack(offset).field(0, 8))
+      },
+      _ => None,
+   };
+   COMPOSER_ARGS
+      .into_iter()
+      .find(|args| {
+         let (Some(window_in), Some(context_in)) = (incoming(args.window), incoming(args.cx))
+         else {
+            return false;
+         };
+         let mut calls_view = false;
+         let mut reads_context = false;
+         let context_app = context_in.clone().field(0, 8);
+         trace(ix, steps, |step, regs| {
+            calls_view |= matches!(step.op, Op::Call(callee)
+               if regs.get(window) == window_in
+                  && (callee == current_view || regs.get(app) == context_app));
+            reads_context |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. }
+               if regs.get(base) == context_in);
+         });
+         calls_view && reads_context
+      })
+      .ok_or_else(|| {
+         format!("composer Window/Context arguments changed (current_view {current_view:#x})")
+      })
+}
+
+/// The composer render's [`ComposerArgs`].
+pub fn composer_args(ix: &Index<'_>) -> Found<ComposerArgs> {
+   verify_composer_args(ix, current_view(ix)?)
 }
 
 fn closure_notify(ix: &Index<'_>, callback: usize) -> Option<usize> {
