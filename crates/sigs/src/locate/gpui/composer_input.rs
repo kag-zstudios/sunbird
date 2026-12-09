@@ -154,35 +154,37 @@ pub struct RichTextFocus {
 /// The caret observer clones its editor's `WeakEntity`, then tests
 /// `FocusHandle::is_focused(&state.handle, window)`, which compares the
 /// handle's id with the window's.
+///
+/// Canary 2.0.101257 moved the test into a method on `(state, window, cx)`,
+/// which the observer calls.
 pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
-   let observer = ix
+   let caret = ix
       .literal(b"caret focus state changed")
       .one("rich-text caret focus change")?;
+   let state = parameter(ix, 1);
    let window = parameter(ix, 0).field(0, 8).field(0, 8);
+   let ((handle, test), observer) = match focus_test(ix, &caret, &state, &window) {
+      Ok(test) => (test, caret),
+      Err(inlined) => {
+         let test = focus_test(ix, &caret, &parameter(ix, 0), &parameter(ix, 1))
+            .map_err(|_| inlined)?;
+         (test, ix.func(caret_observer(ix, caret.start, &state, &window)?)?)
+      },
+   };
    let mut clones = Vec::new();
-   let mut tests = Vec::new();
    trace(ix, &steps(ix, &observer), |step, regs| {
       let Op::Call(target) = step.op else { return };
-      if argument(ix, regs, 1) == window
-         && let Expr::Offset(state, handle) = argument(ix, regs, 0)
-         && *state == parameter(ix, 1)
-         && let Ok(handle) = usize::try_from(handle)
-      {
-         tests.push((handle, target));
-      } else {
-         // arm64 returns the clone through x8, so its source comes first.
-         for source in [0, 1] {
-            if let Expr::Field(captures, entity, 8) = argument(ix, regs, source)
-               && *captures == parameter(ix, 0)
-               && entity > 0
-               && let Ok(entity) = usize::try_from(entity)
-            {
-               clones.push((entity, target, usize::from(source)));
-            }
+      // arm64 returns the clone through x8, so its source comes first.
+      for source in [0, 1] {
+         if let Expr::Field(captures, entity, 8) = argument(ix, regs, source)
+            && *captures == parameter(ix, 0)
+            && entity > 0
+            && let Ok(entity) = usize::try_from(entity)
+         {
+            clones.push((entity, target, usize::from(source)));
          }
       }
    });
-   let (handle, test) = unique(tests, "rich-text focus test")?;
    let (entity, clone, source) = clones
       .first()
       .copied()
@@ -210,6 +212,53 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
       handle,
       focused: focused.ok_or("window focus read")?,
    })
+}
+
+/// The `is_focused` call in `f` on `&state.handle` and `window`, with the
+/// handle's offset.
+fn focus_test(ix: &Index<'_>, f: &Func<'_>, state: &Expr, window: &Expr) -> Found<(usize, usize)> {
+   let mut tests = Vec::new();
+   trace(ix, &steps(ix, f), |step, regs| {
+      if let Op::Call(target) = step.op
+         && argument(ix, regs, 1) == *window
+         && let Expr::Offset(base, handle) = argument(ix, regs, 0)
+         && *base == *state
+         && let Ok(handle) = usize::try_from(handle)
+      {
+         tests.push((handle, target));
+      }
+   });
+   unique(tests, "rich-text focus test")
+}
+
+/// The observer calling the caret's focus change `method` on its `state` and
+/// `window`. Its closure's `FnOnce` shim calls the method the same way, so
+/// the observer is the one in a vtable's `call_mut` slot, which follows the
+/// shim's pointer where the shim's slot follows the alignment.
+fn caret_observer(ix: &Index<'_>, method: usize, state: &Expr, window: &Expr) -> Found<usize> {
+   let mut observers = Vec::new();
+   for site in ix.call_sites(method) {
+      let Some(f) = ix.function(site) else { continue };
+      let mut calls = false;
+      trace(ix, &steps(ix, &f), |step, regs| {
+         calls |= step.at == site
+            && argument(ix, regs, 0) == *state
+            && argument(ix, regs, 1) == *window;
+      });
+      let call_mut = ix.image.pointers_to(f.start).into_iter().any(|slot| {
+         let word = |back: usize| {
+            slot
+               .checked_sub(back)
+               .and_then(|at| ix.image.read_usize(at))
+         };
+         word(8).is_some_and(|once| ix.function(once).is_some_and(|g| g.start == once))
+            && word(16).is_some_and(usize::is_power_of_two)
+      });
+      if calls && call_mut {
+         observers.push(f.start);
+      }
+   }
+   unique(observers, "rich-text caret observer")
 }
 
 /// Whether `func` reads the word at `offset` of its argument `source`, where
