@@ -180,6 +180,10 @@ pub enum State {
    /// can't be replaced (an `AppImage` is read-only).
    #[cfg(target_os = "linux")]
    Unmanaged,
+   /// Discord's own installer put this Discord in a channel folder, whose
+   /// builds its updater replaces and the launcher never installs into.
+   #[cfg(windows)]
+   ChannelInstall,
    Available(Distro),
    Downloading {
       distro:  Distro,
@@ -351,6 +355,10 @@ fn pinned() -> Result<State, String> {
    #[cfg(target_os = "linux")]
    if managed_root().is_none() {
       return Ok(State::Unmanaged);
+   }
+   #[cfg(windows)]
+   if channel_install() {
+      return Ok(State::ChannelInstall);
    }
    let dir = staging()?;
    if dir.join(MANUAL).is_dir() {
@@ -750,9 +758,30 @@ pub fn restart() {
    }
 }
 
+/// Whether this Discord runs from a build folder of a stable, PTB or Canary
+/// install (`%LOCALAPPDATA%\DiscordCanary\phoenix-<version>` beside
+/// `Update.exe`), which the launcher starts but leaves to Discord's updater.
+#[cfg(windows)]
+#[must_use]
+pub fn channel_install() -> bool {
+   std::env::current_exe().is_ok_and(|exe| {
+      exe.parent().is_some_and(|build| {
+         let named = build
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("phoenix-"))
+            .is_some_and(|version| parts(version).is_some());
+         named && build.parent().is_some_and(|root| root.join("Update.exe").is_file())
+      })
+   })
+}
+
 /// Where the launcher looks for staged builds.
 #[cfg(windows)]
 fn staging() -> Result<PathBuf, String> {
+   if channel_install() {
+      return Err("Discord's own updater keeps this install current".to_owned());
+   }
    std::env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
       .map(|dir| PathBuf::from(dir).join("Sunbird").join("discord"))
@@ -960,6 +989,15 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
             )
             .trim_start()
             .to_owned(),
+            None,
+         )
+      },
+      #[cfg(windows)]
+      State::ChannelInstall => {
+         (
+            format!("{summary} Discord's own updater keeps this install current.")
+               .trim_start()
+               .to_owned(),
             None,
          )
       },

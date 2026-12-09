@@ -383,7 +383,7 @@ mod tests {
          fs::write(file, "").unwrap();
       }
       // An Electron-only channel (PTB here) holds no Phoenix.
-      assert_eq!(installs(&local), [new.clone()]);
+      assert_eq!(installs(&local), std::slice::from_ref(&new));
       assert_eq!(app_in(&canary), Some(new.clone()));
       assert_eq!(app_in(&new), Some(new.clone()));
       assert_eq!(channel_root(&new), Some(canary.as_path()));
@@ -395,7 +395,7 @@ mod tests {
       );
       // A partial unpack is not a build.
       fs::create_dir_all(canary.join("phoenix-2.0.101300.partial")).unwrap();
-      assert_eq!(app_in(&canary), Some(new.clone()));
+      assert_eq!(app_in(&canary), Some(new));
       // Not a channel install: saved as is.
       let lone = local.join("phoenix-2.0.1");
       fs::create_dir_all(&lone).unwrap();
