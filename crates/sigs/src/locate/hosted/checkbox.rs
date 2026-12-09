@@ -19,7 +19,6 @@ use crate::{
       },
    },
    locate::{
-      gpui::anchored,
       gpui_layout::handler_store,
       hosted::{
          Call,
@@ -55,11 +54,33 @@ pub struct Checkbox {
 
 /// The builders, or `None` on a build that inlines `new`, which then has
 /// none to call.
+///
+/// Canary 2.0.101223 also loads the id where it saves the "leave silently"
+/// choice, so each function loading it is read and the dialog's decides.
 pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
-   let (page, _, hit) = anchored(ix, ANCHOR)?;
-   if inlined(ix, &page, hit) {
+   let hit = crate::one("leave-group-dm-silently", &ix.text(ANCHOR))?;
+   let pages = ix.literal(ANCHOR).into_iter().collect::<Vec<_>>();
+   if pages.iter().any(|page| inlined(ix, page, hit)) {
       return Ok(None);
    }
+   let mut errors = Vec::new();
+   let mut found = Vec::new();
+   for page in &pages {
+      match from_page(ix, page, hit) {
+         Ok(checkbox) => found.push(checkbox),
+         Err(err) => errors.push(err),
+      }
+   }
+   match found[..] {
+      [checkbox] => Ok(Some(checkbox)),
+      [] if errors.is_empty() => Err("leave-group-dm-silently matched 0 times".to_owned()),
+      [] => Err(errors.join("; ")),
+      _ => Err(format!("{} functions build a Checkbox", found.len())),
+   }
+}
+
+/// The builders, read off `page`, which loads the anchor at `hit`.
+fn from_page(ix: &Index<'_>, page: &Func<'_>, hit: usize) -> Found<Checkbox> {
    let steps = page.flat_steps();
    let regs = regs_of(ix, &steps);
    let from = steps
@@ -137,13 +158,13 @@ pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
    if on_change + 16 > size {
       return Err(format!("on_change at {on_change:#x} past a {size:#x}-byte Checkbox"));
    }
-   Ok(Some(Checkbox {
+   Ok(Checkbox {
       new: new.call.callee,
       into_any,
       on_change,
       flag,
       size,
-   }))
+   })
 }
 
 /// The calls in `steps` from `from` on, with their return slots.
