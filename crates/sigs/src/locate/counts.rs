@@ -27,6 +27,11 @@ use crate::{
 pub const FRIENDS_BADGE: &[u8] = b"dm-friends-badge";
 /// The id the DM list gives its message requests badge.
 pub const MESSAGE_REQUESTS_BADGE: &[u8] = b"dm-message-requests-badge";
+/// The id of the DM list's Friends item, where the rows lost their badge ids
+/// (Windows Canary 2.0.101257).
+const FRIENDS_ITEM: &[u8] = b"friends";
+/// The id of the DM list's Message Requests item.
+const MESSAGE_REQUESTS_ITEM: &[u8] = b"message-requests";
 /// The Friends page's Pending tab label.
 const PENDING_TAB: &[u8] = b"FRIENDS_SECTION_PENDING";
 /// How far past the load of its id the call drawing a badge is.
@@ -35,10 +40,7 @@ const BADGE_REACH: usize = 0x40;
 /// What draws the DM list's pending counts.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PendingCounts {
-   /// The DM list's row badge, `fn(out, id: &str, count: u32, _, _) -> out`,
-   /// which draws [`FRIENDS_BADGE`] and [`MESSAGE_REQUESTS_BADGE`] only. Linux
-   /// builds give each id its own copy of it.
-   pub badges:           Vec<usize>,
+   pub badges:           Badges,
    /// `u32 f(&RelationshipStore)`, the incoming friend and game friend
    /// requests the DM list's Friends row and the inbox's Friends tab show.
    pub friend_requests:  usize,
@@ -47,23 +49,42 @@ pub struct PendingCounts {
    pub message_requests: usize,
 }
 
+/// What draws the counts of the DM list's Friends and Message Requests rows.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Badges {
+   /// The row badge, `fn(out, id: &str, count: u32, _, _) -> out`, which draws
+   /// [`FRIENDS_BADGE`] and [`MESSAGE_REQUESTS_BADGE`] only. Linux builds give
+   /// each id its own copy of it.
+   ById(Vec<usize>),
+   /// One item builder per row, `fn(out, count: u32, selected: bool) -> out`,
+   /// which keeps the count it is given for the item's badge.
+   PerRow {
+      friends:          usize,
+      message_requests: usize,
+   },
+}
+
+/// A call drawing a row's count and the register its count arrives in.
+struct Drawn<'ix> {
+   list:  Func<'ix>,
+   site:  usize,
+   badge: usize,
+   count: Reg,
+}
+
+/// What draws the DM list's pending counts, and the counts it draws.
+///
 /// The DM list draws both badges through one builder, each call just after the
-/// load of its id. The friends count comes from the call whose result the count
-/// argument was copied from.
+/// load of its id, or else through the builder of each row's item, which loads
+/// the item's id itself. The friends count comes from the call whose result
+/// the count argument was copied from.
 pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
-   let (list, friends_call, badge) = badge_call(ix, FRIENDS_BADGE)?;
-   let (requests_list, requests_call, requests_badge) = badge_call(ix, MESSAGE_REQUESTS_BADGE)?;
-   let badges = if badge == requests_badge {
-      vec![badge]
-   } else if same_shape(ix, badge, requests_badge) || same_arity(ix, badge, requests_badge) {
-      vec![badge, requests_badge]
-   } else {
-      return Err(format!(
-         "the DM badges are drawn by {badge:#x} and {requests_badge:#x}"
-      ));
+   let (friends, requests, badges) = match id_badges(ix) {
+      Ok(found) => found,
+      Err(err) => row_badges(ix).map_err(|rows| format!("{err}, and {rows}"))?,
    };
-   let friend_requests = count_source(ix, &list, friends_call)?;
-   let message_requests = count_source(ix, &requests_list, requests_call)?;
+   let friend_requests = count_source(ix, &friends)?;
+   let message_requests = count_source(ix, &requests)?;
    let counter = ix.func(friend_requests)?;
    if !counts_incoming(&counter) && called_tallies(ix, &counter).is_empty() {
       return Err(format!(
@@ -386,9 +407,160 @@ fn filled_words(ix: &Index<'_>, func: &Func<'_>) -> u8 {
    words
 }
 
+/// The calls drawing the friends and message requests badges, through the
+/// builder [`Badges::ById`] names.
+fn id_badges<'ix>(ix: &'ix Index<'ix>) -> Found<(Drawn<'ix>, Drawn<'ix>, Badges)> {
+   let friends = badge_call(ix, FRIENDS_BADGE)?;
+   let requests = badge_call(ix, MESSAGE_REQUESTS_BADGE)?;
+   let (badge, requests_badge) = (friends.badge, requests.badge);
+   let badges = if badge == requests_badge {
+      vec![badge]
+   } else if same_shape(ix, badge, requests_badge) || same_arity(ix, badge, requests_badge) {
+      vec![badge, requests_badge]
+   } else {
+      return Err(format!(
+         "the DM badges are drawn by {badge:#x} and {requests_badge:#x}"
+      ));
+   };
+   Ok((friends, requests, Badges::ById(badges)))
+}
+
+/// The calls building the Friends and Message Requests items, through the
+/// builders [`Badges::PerRow`] names.
+///
+/// The Message Requests builder is the one loading [`MESSAGE_REQUESTS_ITEM`]
+/// that stores the id and its count argument into the item it returns. The
+/// Friends builder loads [`FRIENDS_ITEM`] and stores both at the same offsets.
+/// Each has the one caller, the row.
+fn row_badges<'ix>(ix: &'ix Index<'ix>) -> Found<(Drawn<'ix>, Drawn<'ix>, Badges)> {
+   let (requests, fields) = item_builder(ix, MESSAGE_REQUESTS_ITEM, None)?;
+   let (friends, _) = item_builder(ix, FRIENDS_ITEM, Some(fields))?;
+   let count = ix.isa.slot_arg(0).ok_or("no count argument register")?;
+   let drawn = |badge: usize| {
+      let site = crate::one(
+         &format!("caller of the item builder at {badge:#x}"),
+         &ix.call_sites(badge),
+      )?;
+      let list = ix
+         .function(site)
+         .ok_or_else(|| format!("the item build at {site:#x} is in no function"))?;
+      Ok::<_, String>(Drawn {
+         list,
+         site,
+         badge,
+         count,
+      })
+   };
+   Ok((drawn(friends)?, drawn(requests)?, Badges::PerRow {
+      friends,
+      message_requests: requests,
+   }))
+}
+
+/// Where an item builder stores its id and its count in the item.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ItemFields {
+   id:    isize,
+   count: isize,
+}
+
+/// The one function loading `id` as a whole that stores it and its count
+/// argument into its return slot, at `fields` if given.
+fn item_builder(
+   ix: &Index<'_>,
+   id: &[u8],
+   fields: Option<ItemFields>,
+) -> Found<(usize, ItemFields)> {
+   let name = String::from_utf8_lossy(id);
+   // The ids are packed back to back without a NUL, as for the badge ids.
+   let mut found = ix
+      .text(id)
+      .into_iter()
+      .flat_map(|at| {
+         ix.loads_of(at..at + 1)
+            .into_iter()
+            .filter_map(move |(site, _)| Some((ix.function(site)?, at)))
+      })
+      .filter_map(|(func, at)| {
+         let found = item_fields(ix, &func, at)?;
+         fields
+            .is_none_or(|fields| fields == found)
+            .then_some((func.start, found))
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable_by_key(|&(start, _)| start);
+   found.dedup_by_key(|&mut (start, _)| start);
+   match found[..] {
+      [found] => Ok(found),
+      _ => Err(format!("{name} item builder matched {} times", found.len())),
+   }
+}
+
+/// Where `func` stores the address `id` and its 32-bit count argument into
+/// its return slot.
+fn item_fields(ix: &Index<'_>, func: &Func<'_>, id: usize) -> Option<ItemFields> {
+   let slot = ix.isa.slot()?;
+   let count = ix.isa.slot_arg(0)?;
+   let steps = func.steps();
+   let mut stores = Vec::new();
+   flow::follow(ix.isa, &steps, slot, |step, holds| {
+      if let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size,
+      } = step.op
+         && holds(base)
+      {
+         stores.push((step.at, value, offset, size));
+      }
+   });
+   let mut counted = Vec::new();
+   flow::follow(ix.isa, &steps, count, |step, holds| {
+      if let Op::Store {
+         value: Value::Reg(value),
+         size: 4,
+         ..
+      } = step.op
+         && holds(value)
+      {
+         counted.push(step.at);
+      }
+   });
+   let loads_id = |at: usize, reg: Reg| {
+      steps
+         .iter()
+         .take_while(|step| step.at < at)
+         .filter(|step| step.writes & 1 << reg != 0)
+         .last()
+         .is_some_and(|step| step.op == Op::Addr { reg, target: id })
+   };
+   let one = |offsets: Vec<isize>| {
+      match offsets[..] {
+         [offset] => Some(offset),
+         _ => None,
+      }
+   };
+   let id = one(
+      stores
+         .iter()
+         .filter(|&&(at, value, _, size)| size == 8 && loads_id(at, value))
+         .map(|&(_, _, offset, _)| offset)
+         .collect(),
+   )?;
+   let count = one(
+      stores
+         .iter()
+         .filter(|&&(at, _, _, size)| size == 4 && counted.contains(&at))
+         .map(|&(_, _, offset, _)| offset)
+         .collect(),
+   )?;
+   Some(ItemFields { id, count })
+}
+
 /// The function loading the UI id `id`, and the site and callee of the call
 /// that draws its badge, the first after the load.
-fn badge_call<'ix>(ix: &'ix Index<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize, usize)> {
+fn badge_call<'ix>(ix: &'ix Index<'ix>, id: &[u8]) -> Found<Drawn<'ix>> {
    let name = String::from_utf8_lossy(id);
    // The ids are packed back to back without a NUL, so `literal` misses them.
    let loads = ix
@@ -407,13 +579,18 @@ fn badge_call<'ix>(ix: &'ix Index<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize, u
       .find(|&(site, _)| site > load)
       .filter(|&(site, _)| site - load <= BADGE_REACH)
       .ok_or_else(|| format!("no call follows the {name} load at {load:#x}"))?;
-   Ok((list, site, badge))
+   Ok(Drawn {
+      list,
+      site,
+      badge,
+      count: ix.isa.slot_arg(2).ok_or("no count argument register")?,
+   })
 }
 
-/// Follows the count argument of the call at `site` in `list` back through
+/// Follows the count argument of the call drawing a badge back through
 /// register copies and stack spills to the call that returned it.
-fn count_source(ix: &Index<'_>, list: &Func<'_>, site: usize) -> Found<usize> {
-   let mut reg = ix.isa.slot_arg(2).ok_or("no count argument register")?;
+fn count_source(ix: &Index<'_>, drawn: &Drawn<'_>) -> Found<usize> {
+   let (list, site, mut reg) = (&drawn.list, drawn.site, drawn.count);
    let steps = list.steps();
    let regs = regs_of(ix, &steps);
    let frame = |index: usize, base: Reg, offset: isize| {

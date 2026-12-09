@@ -1355,14 +1355,27 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let found = counts::pending_counts(ix)?;
-         let badges = found
-            .badges
-            .iter()
-            .map(|&badge| hookable(ix, badge))
-            .collect::<Found<Vec<String>>>()?;
+         let badges = match &found.badges {
+            counts::Badges::ById(badges) => {
+               badges
+                  .iter()
+                  .map(|&badge| hookable(ix, badge))
+                  .collect::<Found<Vec<String>>>()?
+                  .join(", ")
+            },
+            &counts::Badges::PerRow {
+               friends,
+               message_requests,
+            } => {
+               format!(
+                  "friends item {}, message requests item {}",
+                  hookable(ix, friends)?,
+                  hookable(ix, message_requests)?
+               )
+            },
+         };
          Ok(format!(
-            "badges {}, friend requests {}, message requests {:#x}",
-            badges.join(", "),
+            "badges {badges}, friend requests {}, message requests {:#x}",
             hookable(ix, found.friend_requests)?,
             found.message_requests
          ))
