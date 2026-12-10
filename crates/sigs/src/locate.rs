@@ -528,7 +528,13 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "access gate",
       families: DESKTOP,
-      run:      |ix| access_gate(ix).map(|func| format!("{func:?}")),
+      run:      |ix| {
+         access_gate(ix).map(|func| format!("{func:?}")).or_else(|read| {
+            access_gate_experiment(ix)
+               .map(|funcs| format!("experiment evaluators {funcs:x?}"))
+               .map_err(|experiment| format!("{read}; and the experiment: {experiment}"))
+         })
+      },
    },
    Locator {
       name:     "access evaluator",
@@ -1774,6 +1780,67 @@ pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 
    crate::one("access gate read", &reads)
 }
+
+/// The access gate's experiment evaluators, a fallback for when the
+/// `ClientAccessGate` read [`access_gate`] rewrites has moved (2.0.101334,
+/// where the read is nowhere the blocked page reaches it by shape).
+///
+/// Discord gates the desktop client behind the experiment
+/// `2026-12-phoenix-app-access-desktop` (older builds `2026-11-phoenix-app-access`).
+/// Every function that loads the `{ptr, len}` slot naming the experiment is an
+/// evaluator, and making each return `Some(true)` opens the gate, the way the
+/// mobile host's [`mobile::access_evaluator`] patches its one evaluator. Extra
+/// copies of the string sit in the image with no code load and are ignored, and
+/// only the first experiment name with any referenced slot is taken, so a build
+/// carrying both names is never mixed.
+pub fn access_gate_experiment(ix: &Index<'_>) -> Found<Vec<usize>> {
+   const EXPERIMENTS: [&[u8]; 2] =
+      [b"2026-12-phoenix-app-access-desktop", b"2026-11-phoenix-app-access"];
+   let width = ix.image.pointer_width;
+   for experiment in EXPERIMENTS {
+      let mut funcs = Vec::new();
+      for string in ix.image.find_data(experiment) {
+         // The experiment's name field `{ptr, len}`, the head of its static
+         // definition. A bare pointer to the string with no length beside it
+         // is some other reference, not the definition.
+         let slots = ix
+            .image
+            .pointers_to(string)
+            .into_iter()
+            .filter(|&slot| ix.image.read_usize(slot + width) == Some(experiment.len()));
+         for slot in slots {
+            // An evaluator either references the definition directly, as the
+            // mobile host does, or loads it from a static that points at it,
+            // as Discord's desktop client does (2.0.101334).
+            let direct = ix.loads_of(slot..slot + 1);
+            let indirect = ix
+               .image
+               .pointers_to(slot)
+               .into_iter()
+               .flat_map(|at| ix.loads_of(at..at + 1));
+            for (site, _) in direct.into_iter().chain(indirect) {
+               if let Some(func) = ix.image.function_containing(site) {
+                  funcs.push(func);
+               }
+            }
+         }
+      }
+      funcs.sort_unstable();
+      funcs.dedup();
+      if !funcs.is_empty() {
+         return Ok(funcs);
+      }
+   }
+   Err("no access gate experiment evaluator".to_owned())
+}
+
+/// `mov al, 1; ret`, an x86-64 evaluator returning `Some(true)`. An
+/// `Option<bool>` is one niche byte: `None` is 2, `Some(false)` 0, `Some(true)`
+/// 1, so this differs from the gate enum's `mov al, 2`.
+pub const X86_SOME_TRUE: [u8; 3] = [0xB0, 0x01, 0xC3];
+
+/// `mov w0, #1; ret`, the arm64 form of [`X86_SOME_TRUE`].
+pub const SOME_TRUE: [u8; 8] = [0x20, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
 
 /// `mov w0, #2; ret`, the access read answering "no gate".
 pub const NO_GATE: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];

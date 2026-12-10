@@ -648,9 +648,15 @@ fn open_access_gate(
    } else {
       &phoenix_sigs::locate::NO_GATE[..]
    };
-   let access = located::ACCESS_GATE
-      .get(ix)
-      .inspect_err(|err| log::warn!("access gate: {err}, leaving it"))?;
+   let access = match located::ACCESS_GATE.get(ix) {
+      Ok(access) => access,
+      // The `ClientAccessGate` read moved out of the blocked page's reach
+      // (2.0.101334). Open the gate through its experiment evaluators instead.
+      Err(read) => {
+         log::warn!("access gate: {read}, trying the experiment evaluators");
+         return open_access_gate_experiment(image, ix);
+      },
+   };
    // SAFETY: Discord's own code, written from `DllMain` or the constructor
    // before it runs.
    match unsafe { image.write_code(access, allowed) } {
@@ -663,6 +669,35 @@ fn open_access_gate(
          Err(err.to_string())
       },
    }
+}
+
+/// Opens the gate by making each client-access experiment evaluator return
+/// `Some(true)`, the fallback for a build where the [`located::ACCESS_GATE`]
+/// read is nowhere the blocked page reaches it.
+fn open_access_gate_experiment(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+) -> Result<(), String> {
+   use phoenix_sigs::locate::{
+      SOME_TRUE,
+      X86_SOME_TRUE,
+   };
+   let some_true: &[u8] = if X86_CODE { &X86_SOME_TRUE } else { &SOME_TRUE };
+   let evaluators = located::ACCESS_EXPERIMENT
+      .get(ix)
+      .inspect_err(|err| log::warn!("access gate: {err}, leaving it"))?;
+   for &at in &evaluators {
+      // SAFETY: as for the access read in `open_access_gate`.
+      unsafe { image.write_code(at, some_true) }.map_err(|err| {
+         log::error!("access gate: {err}");
+         err.to_string()
+      })?;
+   }
+   log::info!(
+      "access gate: open through {} experiment evaluator(s)",
+      evaluators.len()
+   );
+   Ok(())
 }
 
 /// What opens beside the gate: message alerts a gated client drops, and on

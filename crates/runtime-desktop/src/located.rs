@@ -253,6 +253,10 @@ impl<T: Serialize + DeserializeOwned> Prefetch for Locator<T> {
 pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix| {
    locate::access_gate(ix).map(|func| func.start)
 });
+pub static ACCESS_EXPERIMENT: Locator<Vec<usize>> =
+   Locator::new("locate::access_gate_experiment", |ix| {
+      locate::access_gate_experiment(ix)
+   });
 pub static BUILD_EXPIRY: Locator<BuildExpiry> =
    Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
 pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
