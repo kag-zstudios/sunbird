@@ -549,7 +549,7 @@ fn install_entry(
    );
    if !hook_unselect(image, ix, &rows) {
       log::warn!("desktop settings: the active page stays selected beside Sunbird");
-   } else if !hook_title(image, ix, page_offset) {
+   } else if !hook_title(image, ix) {
       log::warn!("desktop settings: the active page's title stays beside Sunbird");
    }
    true
@@ -579,14 +579,8 @@ fn hook_select(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, selec
 /// Has the pane's title name Sunbird while it is open: x86 sends the header's
 /// one call of the page-name function through [`title_call_detour`], arm64,
 /// with no call-site hooks, marks the header's render for [`name_detour`].
-fn hook_title(
-   image: &Image<'static>,
-   ix: &crate::located::LazyIndex<'_>,
-   page_offset: usize,
-) -> bool {
-   let Some(title) = found(crate::located::get("locate::settings_title", || {
-      locate::settings_title(ix, page_offset)
-   })) else {
+fn hook_title(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
+   let Some(title) = found(crate::located::SETTINGS_TITLE.get(ix)) else {
       return false;
    };
    let Some(translate) = found(crate::sret_wrap(title.translate).map_err(str::to_owned)) else {

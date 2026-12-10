@@ -385,6 +385,14 @@ pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
+pub static SETTINGS_TITLE: Locator<locate::settings::SettingsTitle> =
+   Locator::new("locate::settings_title", |ix| {
+      // The name and arguments `settings::install` saves this under.
+      let section = get("locate::settings_section", || {
+         locate::settings::settings_section(ix)
+      })?;
+      locate::settings::settings_title(ix, section.page_offset)
+   });
 pub static SCALE_FADE: Locator<ScaleFade> =
    Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
 pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
@@ -459,6 +467,9 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,
+      // Reads the page-name function, which `settings` hooks, and the
+      // visibility guard it patches.
+      &SETTINGS_TITLE,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
    ];
