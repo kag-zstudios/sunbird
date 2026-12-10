@@ -18,7 +18,6 @@ use std::{
 };
 
 use phoenix_hook::x86;
-use phoenix_sigs::locate::message;
 
 /// `Result<Value, Error>` is 9 words; the slack covers a larger build.
 type Slot = [u64; 16];
@@ -47,7 +46,7 @@ struct Bucket {
 /// Locates `to_value` and the drop glue from `prepare`, or the writer when
 /// this build has no `to_value`.
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("message::message_json", || message::message_json(ix)) {
+   match crate::located::MESSAGE_JSON.get(ix) {
       Ok(found) => {
          // SAFETY: shape-checked by `sigs`; both take their pointers in the
          // first argument registers, as the C ABI passes them.
