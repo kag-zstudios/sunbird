@@ -305,9 +305,7 @@ pub mod buttons {
       };
       let _ = ORIG.set(orig);
       log::info!("composer buttons: hooked the button row @ {func:#x}");
-      match crate::located::get("gpui::composer_args", || {
-         phoenix_sigs::locate::gpui::composer_args(ix)
-      }) {
+      match crate::located::COMPOSER_ARGS.get(ix) {
          Ok(args) => {
             let _ = ARGS.set(args);
          },

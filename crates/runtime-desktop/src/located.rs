@@ -385,6 +385,8 @@ pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
+pub static COMPOSER_ARGS: Locator<gpui::ComposerArgs> =
+   Locator::new("gpui::composer_args", |ix| gpui::composer_args(ix));
 pub static SCALE_FADE: Locator<ScaleFade> =
    Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
 pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
@@ -459,6 +461,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,
+      // Reads the composer render `composer_buttons` hooks.
+      &COMPOSER_ARGS,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
    ];
